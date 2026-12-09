@@ -1256,10 +1256,23 @@ _relay_selfcheck() { # 落地 outbound tag
 # 服务管理
 _manage_service() {
     local action="$1"
-    # 中转脚本可能使用独立服务或主服务，此处保持与主脚本一致的逻辑
+    # 中转脚本可能使用独立服务或主服务。两个 unit 同时存在时必须挑「当前真正在跑」的那个：
+    # 只看文件存在就重启 sing-box-relay，会出现配置写进文件、实际监听端口的 sing-box
+    # 仍是旧进程，客户端还能连上已删除的入口。
     local service_pkg="sing-box"
-    # 如果检测到中转专用服务文件，则使用单机中转模式
-    [ -f "/etc/systemd/system/sing-box-relay.service" ] && service_pkg="sing-box-relay"
+    if [ -f "/etc/systemd/system/sing-box-relay.service" ]; then
+        service_pkg="sing-box-relay"
+        if [ "${INIT_SYSTEM:-}" = "systemd" ]; then
+            if ! systemctl is-active --quiet sing-box-relay 2>/dev/null; then
+                systemctl is-active --quiet sing-box 2>/dev/null && service_pkg="sing-box"
+            fi
+        elif [ "${INIT_SYSTEM:-}" = "openrc" ]; then
+            if ! rc-service sing-box-relay status >/dev/null 2>&1; then
+                rc-service sing-box status >/dev/null 2>&1 && service_pkg="sing-box"
+            fi
+        fi
+    fi
+
 
     _info "执行服务操作: $action ($service_pkg)..."
     case "$INIT_SYSTEM" in
@@ -2250,6 +2263,8 @@ _relay_scope_bind() { # inbound JSON 落地 tag 专属用户 JSON 凭据编号 [
         if _txn_rollback "$txn_dir"; then
             _error "写入中转专属凭据失败，已恢复原配置"
         fi
+        # 回滚只恢复文件；若刚才的 restart 已把进程停掉，必须再拉回旧配置。
+        _manage_service restart >/dev/null 2>&1 || _warn "回滚后重启失败，请手动重启 sing-box"
         _state_lock_release
         return 1
     fi
@@ -4323,6 +4338,8 @@ _clear_all_relays() {
         if _txn_rollback "$txn_dir"; then
             _error "清空中转失败，已恢复原配置"
         fi
+        # 回滚只恢复文件；若 restart 已把进程停掉，必须再拉回旧配置。
+        _manage_service restart >/dev/null 2>&1 || _warn "回滚后重启失败，请手动重启 sing-box"
         _state_lock_release
         return 1
     fi
@@ -4358,6 +4375,7 @@ _clear_all_relays() {
     [ "$commit_rc" -eq 0 ] || return 1
     _success "全部中转已清空；主节点、Xray 与端口转发配置均已保留"
     _relay_pending_revoke_notice "${token_ids:-}"
+    _relay_wait_return
 }
 
 _delete_relay() {
@@ -5966,7 +5984,7 @@ _menu() {
         echo -e "${CYAN}"
         echo "  ╔═══════════════════════════════════════╗"
         echo "  ║       singbox-lite 进阶转发管理       ║"
-        echo "  ║                (v36)                  ║"
+        echo "  ║                (v37)                  ║"
         echo "  ╚═══════════════════════════════════════╝"
         echo -e "${NC}"
 
