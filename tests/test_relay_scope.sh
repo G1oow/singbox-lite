@@ -89,6 +89,7 @@ _log_operation() { printf '%s: %s\n' "$1" "$2" >> "$WORK/operations.log"; }
 _state_lock_acquire() { return 0; }
 _state_lock_release() { return 0; }
 _manage_service() { return 0; }
+_relay_wait_return() { return 0; }
 # 首次失败后放行，避免回滚时因为同一个故障无法恢复。
 _restart_checked() {
     if [ -f "${RESTART_FAIL_ONCE:-$WORK/never}" ]; then
@@ -984,6 +985,12 @@ config_fn=$(sed -n '/^_relay_config() {$/,/^}$/p' "$ROOT/advanced_relay.sh")
 check "导入 Token 成功与失败都暂停" "2" "$(printf '%s\n' "$config_fn" | grep -c '_relay_wait_return')"
 import_fn=$(sed -n '/^_import_link_config() {$/,/^}$/p' "$ROOT/advanced_relay.sh")
 check "导入第三方节点成功与失败都暂停" "2" "$(printf '%s\n' "$import_fn" | grep -c '_relay_wait_return')"
+clear_fn=$(sed -n '/^_clear_all_relays() {$/,/^}$/p' "$ROOT/advanced_relay.sh")
+check "清空中转结束后暂停" "1" "$(printf '%s\n' "$clear_fn" | grep -c '_relay_wait_return')"
+# 两个 service unit 同时存在时，必须重启当前真正在跑的那个，而不是只看文件存在。
+service_fn=$(sed -n '/^_manage_service() {$/,/^}$/p' "$ROOT/advanced_relay.sh")
+check "服务选择优先真正在跑的 unit" "yes" \
+    "$(printf '%s\n' "$service_fn" | grep -q 'is-active --quiet sing-box-relay' && echo yes || echo no)"
 printf '\n'
 if [ "$fail" -eq 0 ]; then
     echo "全部通过"
