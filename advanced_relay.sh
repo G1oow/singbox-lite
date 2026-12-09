@@ -3636,15 +3636,19 @@ _relay_prompt_new_entry() {
 }
 
 # 分享链接里只有端口与名称随克隆变化；host 可能是域名、IPv4 或 [IPv6]。
-# vmess 是整段 base64，端口不在可定位的明文位置上，直接拒绝。
-_relay_rewrite_share_link() { # 链接 新端口 新名称
-    local link="${1:-}" port="${2:-}" name="${3:-}" encoded=""
+# strip_hop=true 时去掉 mport：Hysteria2 的端口跳跃靠原节点上的 nftables 规则，
+# 克隆件没有对应规则，沿用 mport 只会把客户端打到原节点的跳跃范围上。
+_relay_rewrite_share_link() { # 链接 新端口 新名称 [strip_hop]
+    local link="${1:-}" port="${2:-}" name="${3:-}" strip_hop="${4:-false}" encoded=""
     [ -n "$link" ] && _valid_port "$port" || return 1
     case "$link" in vmess://*) return 1 ;; esac
     if [[ "$link" =~ ^([^:]+://[^@]*@(\[[0-9A-Fa-f:]+\]|[^:/?#]+)):[0-9]+(.*)$ ]]; then
         link="${BASH_REMATCH[1]}:${port}${BASH_REMATCH[3]}"
     else
         return 1
+    fi
+    if [ "$strip_hop" = "true" ]; then
+        link=$(printf '%s' "$link" | sed -E 's/\?mport=[^&#]*&/?/; s/[?&]mport=[^&#]*//g')
     fi
     encoded=$(_url_encode "$name")
     # 名称放在链接末尾的 fragment 里，客户端用它做显示名。
@@ -3657,6 +3661,7 @@ _relay_rewrite_share_link() { # 链接 新端口 新名称
 }
 
 # 从主 Clash 配置复制该节点的 proxy 条目：名称与端口换成克隆件的，其余字段原样沿用。
+# ports 是 Hysteria2 的端口跳跃字段，克隆件没有对应 nftables 规则，必须摘掉。
 _relay_clone_clash_proxy() { # 原节点名 新端口 新名称
     local src_name="${1:-}" port="${2:-}" new_name="${3:-}"
     [ -n "$src_name" ] && _valid_port "$port" || return 1
@@ -3664,7 +3669,7 @@ _relay_clone_clash_proxy() { # 原节点名 新端口 新名称
     export SRC_PROXY_NAME="$src_name"
     "$YQ_BINARY" eval -o=json '.proxies[]? | select(.name == strenv(SRC_PROXY_NAME))' "$RELAY_CLASH_YAML" 2>/dev/null |
         jq -c --arg n "$new_name" --argjson p "$port" \
-            'if type == "object" then .name = $n | .port = $p else empty end' 2>/dev/null |
+            'if type == "object" then .name = $n | .port = $p | del(.ports) else empty end' 2>/dev/null |
         head -n 1
 }
 
@@ -3736,7 +3741,10 @@ _relay_clone_entry() { # $1=落地协议标签
     inbound_tag="clone-${type}-in-${new_port}"
     new_inbound=$(printf '%s' "$src_inbound" | jq -c --arg t "$inbound_tag" --argjson p "$new_port" \
         '.tag = $t | .listen_port = $p') || return 1
-    new_link=$(_relay_rewrite_share_link "$link" "$new_port" "$node_name") || new_link=""
+    # Hysteria2 的端口跳跃绑定在原节点的 nftables 规则上，克隆件没有，链接里也不能带 mport。
+    local strip_hop="false"
+    [ "$type" = "hysteria2" ] && strip_hop="true"
+    new_link=$(_relay_rewrite_share_link "$link" "$new_port" "$node_name" "$strip_hop") || new_link=""
     if [ -z "$new_link" ]; then
         _error "无法按新端口重写分享链接，已取消"
         _warn "vmess 等整段编码的链接无法改写，请改用新建中转入口。"
@@ -5984,7 +5992,7 @@ _menu() {
         echo -e "${CYAN}"
         echo "  ╔═══════════════════════════════════════╗"
         echo "  ║       singbox-lite 进阶转发管理       ║"
-        echo "  ║                (v37)                  ║"
+        echo "  ║                (v38)                  ║"
         echo "  ╚═══════════════════════════════════════╝"
         echo -e "${NC}"
 

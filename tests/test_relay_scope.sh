@@ -911,6 +911,15 @@ check "IPv4 链接换端口并重写名称" \
 check "IPv6 链接换端口" "vless://uuid@[2001:db8::1]:39002?type=tcp#n" \
     "$(_relay_rewrite_share_link 'vless://uuid@[2001:db8::1]:8443?type=tcp#x' 39002 'n')"
 check "整段编码的链接拒绝改写" "" "$(_relay_rewrite_share_link 'vmess://eyJhZGQiOiIxOTIuMC4yLjEwIn0=' 39003 'n')"
+# Hysteria2 的端口跳跃属于原节点的 nftables 规则，克隆件必须摘掉 mport。
+check "Hysteria2 链接去掉端口跳跃" \
+    'hysteria2://pw@192.0.2.10:39004?sni=www.example.com&up=10000&down=10000#n' \
+    "$(_relay_rewrite_share_link 'hysteria2://pw@192.0.2.10:8443?sni=www.example.com&up=10000&down=10000&mport=20000-30000#old' 39004 'n' true)"
+check "mport 在参数首位也能去掉" \
+    'hysteria2://pw@192.0.2.10:39005?sni=www.example.com#n' \
+    "$(_relay_rewrite_share_link 'hysteria2://pw@192.0.2.10:8443?mport=20000-30000&sni=www.example.com#old' 39005 'n' true)"
+check "不启用 strip 时保留 mport" "yes" \
+    "$([[ "$(_relay_rewrite_share_link 'hysteria2://pw@192.0.2.10:8443?sni=x&mport=20000-30000#old' 39006 'n')" == *"mport=20000-30000"* ]] && echo yes || echo no)"
 
 echo '== 历史复用链路的身份标记 =='
 seed_reuse_fixture
