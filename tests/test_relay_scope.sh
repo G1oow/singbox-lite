@@ -976,6 +976,14 @@ check "清空后主配置节点仍在" "1" "$(jq '.inbounds | length' "$MAIN_CON
 check "清空后主节点证书未被删除" "reuse-cert" "$(cat "$RELAY_AUX_DIR/vless-in-8443.pem")"
 check "清空后中转配置为空" "0" "$(jq '[.inbounds, .outbounds, .route.rules] | map(length) | add' "$RELAY_CONFIG_FILE")"
 
+echo '== 结果输出后必须停住 =='
+# 进阶转发菜单每轮都 clear，成功路径不停一下就会把刚打印的分享链接冲掉。
+wait_fn=$(sed -n '/^_relay_wait_return() {$/,/^}$/p' "$ROOT/advanced_relay.sh")
+check "存在结果暂停函数" "yes" "$([ -n "$wait_fn" ] && echo yes || echo no)"
+config_fn=$(sed -n '/^_relay_config() {$/,/^}$/p' "$ROOT/advanced_relay.sh")
+check "导入 Token 成功与失败都暂停" "2" "$(printf '%s\n' "$config_fn" | grep -c '_relay_wait_return')"
+import_fn=$(sed -n '/^_import_link_config() {$/,/^}$/p' "$ROOT/advanced_relay.sh")
+check "导入第三方节点成功与失败都暂停" "2" "$(printf '%s\n' "$import_fn" | grep -c '_relay_wait_return')"
 printf '\n'
 if [ "$fail" -eq 0 ]; then
     echo "全部通过"

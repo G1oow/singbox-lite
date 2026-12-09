@@ -2026,7 +2026,11 @@ _import_link_config() {
         return
     }
     # 地址与端口由 _finalize_relay_setup 从 outbound 自身派生并校验，这里不再重复解析一遍。
-    _finalize_relay_setup "$outbound_json" || { read -r -p "  按回车键返回..."; return 1; }
+    if ! _finalize_relay_setup "$outbound_json"; then
+        _relay_wait_return
+        return 1
+    fi
+    _relay_wait_return
 }
 
 # 检查依赖 (主脚本已预装绝大部分，此处仅做快速校验)
@@ -3737,6 +3741,13 @@ _relay_clone_entry() { # $1=落地协议标签
           inbound:$inb, proxy:$px}'
 }
 
+# 中转结果（分享链接、落地地址）是这条链路唯一的交付物，回菜单前必须停一下：
+# 进阶转发菜单每轮都会 clear，不停就会把刚打印的内容整屏冲掉。
+_relay_wait_return() {
+    read -r -p "  按回车键返回..." || true
+    return 0
+}
+
 # --- 通用：完成中转配置 (Inbound + Outbound写入) ---
 # 参数: $1=落地 outbound JSON, $2=落地元信息 JSON（token_id/token_scope/landing_inbound，可省略）
 _finalize_relay_setup() {
@@ -4163,7 +4174,12 @@ _relay_config() {
     if [ -z "$outbound_json" ]; then _error "Token 解析失败"; read -r -p "  按回车键返回..."; return; fi
     local landing_meta_json
     landing_meta_json=$(_relay_landing_meta "$landing_inbound" "$token_scope" "$token_id")
-    _finalize_relay_setup "$outbound_json" "$landing_meta_json" || { read -r -p "  按回车键返回..."; return 1; }
+    if ! _finalize_relay_setup "$outbound_json" "$landing_meta_json"; then
+        _relay_wait_return
+        return 1
+    fi
+    # 分享链接就在这里打印，回菜单前必须停住：菜单循环顶部会 clear。
+    _relay_wait_return
 }
 
 # --- 3. 查看中转路由 ---
@@ -5950,7 +5966,7 @@ _menu() {
         echo -e "${CYAN}"
         echo "  ╔═══════════════════════════════════════╗"
         echo "  ║       singbox-lite 进阶转发管理       ║"
-        echo "  ║                (v35)                  ║"
+        echo "  ║                (v36)                  ║"
         echo "  ╚═══════════════════════════════════════╝"
         echo -e "${NC}"
 
