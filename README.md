@@ -2,7 +2,7 @@
 
 一套面向 Linux 服务器的 sing-box + Xray 双核心管理脚本，提供节点创建、服务管理、落地/中转、第三方节点导入、端口转发、Argo 隧道和 Clash/Mihomo 配置输出。
 
-当前文档按以下脚本版本整理：`singbox.sh v140`、`advanced_relay.sh v38`、`xray_manager.sh v3.1.5`。
+当前文档按以下脚本版本整理：`singbox.sh v141`、`advanced_relay.sh v39`、`xray_manager.sh v3.1.5`。
 
 > 脚本需要 root 权限。请仅在拥有管理权或明确授权的服务器和网络中使用。
 
@@ -20,7 +20,7 @@
 
 - sing-box 与 Xray 双核心可独立安装、更新和运行。
 - 节点创建、查看、删除、端口修改、批量创建和分享链接输出。
-- VLESS、Trojan、Hysteria2、TUIC、AnyTLS、Shadowsocks、SOCKS5 等协议管理。
+- VLESS、Trojan、Hysteria2、TUIC、AnyTLS、Naive、Shadowsocks、SOCKS5 等协议管理。
 - VLESS-WS / Trojan-WS 的 Argo 临时隧道和固定隧道。
 - 支持本机节点 Token 与第三方落地节点两种接入流程，并可选择五种中转入口协议。
 - nftables 内核转发与 sing-box 用户态转发双引擎，按实际权限自动选择。
@@ -60,13 +60,14 @@ sb
 
 首次启动会安装基础依赖并初始化状态文件，但不会强制同时安装两个核心。请按需要使用主菜单 `[15]` 安装/更新 sing-box，使用 `[16]` 安装/更新 Xray。
 
-`[15]` 进入后可选择：
+`[15]` 进入后版本策略统一为**跟随最新稳定版**，仅提供 `[1] 安装/更新最新稳定版` 与 `[0] 返回主菜单`：
 
-1. 安装/更新 sing-box 最新稳定版。
-2. 安装固定版 `1.13.21`。安装成功后会写入持久版本锁，后续不能再通过脚本升级核心，只能重新安装同一固定版本。
+1. 不再提供固定版本（如旧版的 `1.13.21`）安装选项；核心安装与更新函数也只接受 `latest` 目标。
+2. 旧版脚本写入的持久固定锁 `core-version.lock` 会在脚本启动、进入 `[15]` 菜单或执行核心更新时自动删除，老机器升级脚本后不会被继续卡在旧版本，主菜单也不再显示固定版徽标。
 
-固定版锁定状态会显示在主菜单的 sing-box 版本旁。固定版和最新版都会校验官方发布标签、资产名称、SHA-256 摘要、二进制实际版本以及现有 `config.json + relay.json` 组合配置；任一步失败都不会提交新核心。
-暂存核与旧核回滚副本都放在核心目录内且文件名带进程号，提交或回滚成功即删除；若更新被中断（Ctrl+C、断连、OOM），下一次更新和面板退出时会按进程号判活清理，连同 `/var/tmp/.singbox-install.*` 解压目录一起收掉。旧核回滚副本改用硬链接，换核窗口内不再额外占用一份核心磁盘。
+每次安装/更新都会校验官方发布标签、资产名称、SHA-256 摘要、二进制实际版本以及现有 `config.json + relay.json` 组合配置；任一步失败都不会提交新核心，并自动恢复旧核心。
+sing-box 1.14 官方无后缀 Linux 压缩包（purego 构建）已内置 Naive 出站，运行时需要与 `sing-box` 二进制同目录的 `libcronet.so`（压缩包内附带）。脚本会在版本与组合配置预检前先把库放到待检二进制旁确保可加载，正式替换时将暂存的 `libcronet.so` 与核心二进制成对原子提交：原本已有库时生成硬链接备份并在失败/回滚时同步恢复，原本无库时回滚会移除新放入的库，提交成功后清理备份。未附带该库的包（如静态链接包）不会触发库替换。
+暂存核、旧核回滚副本与库暂存/回滚文件（`.sing-box.new.*`、`.sing-box.rollback.*`、`.libcronet.new.*`、`.libcronet.rollback.*`）都放在核心目录内且文件名带进程号，提交或回滚成功即删除；若更新被中断（Ctrl+C、断连、OOM），下一次更新和面板退出时会按进程号判活清理（其他仍在运行的面板实例的文件不动），连同 `/var/tmp/.singbox-install.*` 解压目录一起收掉。旧核与旧库回滚副本优先使用硬链接，换核窗口内不再额外占用整份磁盘。配置校验与运行验证过程会带上核心所在目录的库搜索路径以加载 `libcronet.so`。
 
 子脚本缺失时，主脚本会从同一仓库下载，并在覆盖或执行前检查 HTTPS 来源、非空内容、Bash shebang 和语法。
 
@@ -98,7 +99,7 @@ sb
 |  | 22 | WARP 出口（注册 WARP 设备，按节点或域名/IP 分流，纯出站不接管系统路由） |
 | 退出 | 0 | 退出脚本 |
 
-`[5] 修改节点` 会按实际协议显示可用项目。所有主节点均可修改名称、客户端连接地址、端口和认证信息；Reality 可更新伪装域名并轮换密钥，TLS 类节点可更新 SNI、自签证书或自定义证书，WebSocket/gRPC 可修改传输路径，Hysteria2 还可调整混淆、端口跳跃和客户端带宽。保存时会统一校验 sing-box 配置并同步元数据、分享链接与 Clash/Mihomo 配置，失败则自动回滚。
+`[5] 修改节点` 会按实际协议显示可用项目。所有主节点均可修改名称、客户端连接地址、端口和认证信息；Reality 可更新伪装域名并轮换密钥，TLS 类节点可更新 SNI、自签证书或自定义证书，WebSocket/gRPC 可修改传输路径，Hysteria2 还可调整混淆（Salamander/Gecko 及包长）、端口跳跃、客户端带宽和 BBR 拥塞配置（`bbr_profile`），Naive 还可调整监听协议（双协议 / 仅 TCP / 仅 UDP）与 QUIC 拥塞控制。保存时会统一校验 sing-box 配置并同步元数据、分享链接与 Clash/Mihomo 配置，失败则自动回滚。
 `[20] 一键更换所有节点 SNI` 把全部可管理主节点的伪装域名统一换成同一个值：Reality 同步 `tls.server_name` 与 `handshake.server`，ShadowTLS 更新 `handshake.server`，TLS 类节点更新 `server_name` 并按需重新签发脚本自管的 RSA 自签证书（`SINGBOX_DIR/<tag>.pem` / `.key`，含同名与泛域名 SAN），Hysteria2 的跳跃子入站会跟随主节点同步。使用自定义证书（含 acme.sh 符号链接与外部路径）的节点整体跳过，避免换 SNI 后证书不匹配；VLESS-TCP、Shadowsocks、SOCKS5 等无 SNI 的节点同样跳过。执行前会列出每个节点的处理方式，执行时持状态锁、创建事务快照、校验 `config.json + relay.json` 组合配置并在失败时自动回滚，成功后重启一次服务并直接输出聚合 Base64 订阅（不再询问）。
 `[21] 伪装域名（Caddy）` 把节点伪装成一个真实可访问的 HTTPS 网站：由 Caddy 出示 ACME 真证书并返回伪装页，因此 `https://<你的域名>/` 在浏览器里是一个正常站点。**伪装域名不是 Reality 独属**：没有任何 Reality 节点时同样可以部署，该域名与这张公网可信证书可以直接给 VLESS-WS/gRPC、Trojan-WS、AnyTLS、Hysteria2、TUIC 等 TLS 类节点复用。
 
@@ -138,6 +139,7 @@ sb
 | TUIC v5 | `🇭🇰 香港-tuic-ZT7K2M` |
 | Shadowsocks | `🇭🇰 香港-SS-2022-aes256-ZT7K2M` |
 | Argo 临时/固定隧道 | `🇭🇰 香港-Argo-Temp-Vless-ZT7K2M` |
+| Naive | `🇭🇰 香港-Naive-ZT7K2M` |
 | Xray VLESS + gRPC + Reality | `🇭🇰 香港-Vless-gRPC-Reality-ZT7K2M` |
 
 - 地区：按本机公网 IP 归属地自动识别，结果写入 `/usr/local/etc/sing-box/node-region.cache`；只有首次创建节点时会联网查询，之后直接使用缓存。
@@ -171,12 +173,13 @@ sb
 | 3 | Trojan + WebSocket + TLS | 支持自签名或自备证书，可输出直连/CF 场景配置 |
 | 4 | VLESS + gRPC + TLS | 支持 gRPC TLS 节点创建 |
 | 5 | AnyTLS / Any-Reality | 可单独创建或同时创建；Any-Reality 不写入 Mihomo `clash.yaml` |
-| 6 | Hysteria2 | 支持 Salamander 混淆和端口跳跃 |
+| 6 | Hysteria2 | 支持 Salamander / Gecko 混淆（含包长）、BBR 配置和端口跳跃 |
 | 7 | TUIC v5 | 使用 QUIC/UDP |
 | 8 | Shadowsocks | 经典 SS、SS2022、Padding、SS2022 + ShadowTLS v3 |
 | 9 | 纯 VLESS + TCP | 无 TLS/Reality，适合明确知道风险和使用场景的用户 |
 | 10 | SOCKS5 | 本机创建的是用户名/密码认证节点 |
-| 11 | 批量创建 | 支持多协议组合、端口规划、冲突检查和整批回滚 |
+| 11 | Naive | 默认同时监听 HTTP/2 (TCP) 与 HTTP/3 (UDP)，基于 Chromium Cronet 校验证书 |
+| 12 | 批量创建 | 支持多协议组合、端口规划、冲突检查和整批回滚 |
 
 sing-box Shadowsocks 可选项：
 
@@ -193,6 +196,28 @@ sing-box Shadowsocks 可选项：
 SS2022 会按算法生成严格长度的 Base64 密钥：AES-128 使用 16 字节，AES-256 与 ChaCha20 使用 32 字节。批量创建支持前述七种纯 SS 加密方式及 Padding 组合。
 
 ShadowTLS 组合没有通用的单行分享链接，脚本会给出 Mihomo 配置参考，并把完整配置写入 `clash.yaml`。
+
+### Hysteria2 1.14 增强：Gecko 混淆与 BBR 配置
+
+- **混淆方式**：创建 Hysteria2 时可选 `1) 关闭`、`2) Salamander`、`3) Gecko`（兼容旧输入 `y`/`Y` 视为 Salamander）；批量创建混淆参数支持 `none` / `salamander` / `gecko`。`[5] 修改节点` 的 `6) 修改 QUIC 混淆` 可随时在关闭、Salamander、Gecko 之间切换，原生/转发跳跃子入站会同步跟随主入站混淆与 BBR 配置。
+- **Gecko 包长**：选择 Gecko 后可填最小/最大包长，默认 `512`–`1200`，合法范围为 `1 <= 最小包长 <= 最大包长 <= 65535`。`config.json` 的 `obfs` 写入 `type: "gecko"`、`password`、`min_packet_size`、`max_packet_size`；切换到 Salamander 或关闭混淆时自动清理 Gecko 包长字段，不会残留。
+- **客户端输出**：
+  - Mihomo / Clash `clash.yaml` 同步 `obfs: gecko`、`obfs-password`、`obfs-min-packet-size`、`obfs-max-packet-size`（Salamander 或无混淆时不写包长字段）；客户端需使用支持 Gecko 混淆的较新版 Mihomo。
+  - 分享链接始终写标准参数 `obfs=<type>&obfs-password=...`；仅当 Gecko 包长不是默认 `512`–`1200` 时才额外附加 `minPacketSize` 与 `maxPacketSize` 扩展参数（官方 URI 规范只定义 `obfs` 与 `obfs-password`，非默认包长需要客户端支持该扩展参数，脚本会给出提示）。
+- **BBR 拥塞配置**：`bbr_profile` 支持 `standard`（默认，核心默认即 `standard`，因此 `config.json` 与 YAML 中省略）/ `conservative` / `aggressive`。创建时可选，或在 `[5]` 菜单 `9) 修改 BBR 拥塞配置` 调整；服务端写 `bbr_profile`（`standard` 时删除字段），Mihomo YAML 写 `bbr-profile`（`standard` 时不写）。
+
+### Naive 节点与客户端兼容
+
+- **核心要求**：Naive 入站由 sing-box 原生提供（`type: "naive"`），脚本安装的最新稳定版核心直接支持。若要把 Naive 节点导出为中转落地 Token（Naive 出站），核心必须包含 `with_naive_outbound` 并在同目录具备 `libcronet.so`——脚本安装的 v1.14 官方 purego 核心已内置出站并在安装时自动部署该库。
+- **监听与传输**：默认省略 `network` 字段，同时监听 TCP（HTTP/2，`h2`/`http/1.1`）与 UDP（HTTP/3，`h3`）。创建或 `[5]` → `6) 修改监听协议与 QUIC 拥塞控制` 可切换为双协议（删除 `.network`）、仅 HTTP/2（`"network": "tcp"`）或仅 HTTP/3（`"network": "udp"`）。注意 `network` 只写 `"tcp"` / `"udp"` 或省略，绝不会写入 `"tcp+udp"`（内核 `NetworkList` 不接受该字符串）。脚本也不在 `tls` 中写 `alpn`，由核心按监听器自动设置。
+- **QUIC 拥塞控制**：可选 `bbr`（默认，省略字段由核心取默认）、`cubic`、`reno`，写入 `quic_congestion_control`（仅 HTTP/3/UDP 监听时生效，双协议下 HTTP/3 部分使用）。
+- **认证**：使用 `users` 中的 `username` + `password`（Basic Auth）；用户名不能为空且不能含冒号或空白字符。`[5]` → `4)` 可修改用户名和密码。
+- **证书校验（与 Hy2/AnyTLS 最大的区别）**：Naive 基于 Chromium Cronet，**sing-box Naive 出站拒绝 `tls.insecure`**，Mihomo Naive 也**不支持 `skip-cert-verify`**，且出站同样拒绝 `alpn`、`min_version`、`max_version`、`uTLS`、`reality` 等配置。因此：
+  - **强烈建议使用公网可信证书**（例如复用 `[21]` 伪装站的 ACME 证书或自有受信证书），保证 SNI 与证书域名一致。复用伪装站证书或 `[20]` 换用可信证书后，脚本会自动清除 YAML 中的 `ca` 固定信任。
+  - 自签/未受信证书场景下，`clash.yaml` 会把服务端证书 PEM 内嵌到 `ca` 字段作为固定信任根（**不会**写 `skip-cert-verify`），供支持 `ca` 的新版 Mihomo（v1.19.36 及以上或对应新版客户端）校验证书链与 SNI；其他不支持自定义 `ca` 的客户端无法靠“跳过验证”连上自签 Naive。
+  - 分享链接形如 `naive+https://<用户名>:<密码>@<地址>:<端口>?sni=<SNI>#<名称>`（仅 UDP/HTTP3 监听时使用 `naive+quic://`），**不附带 `insecure=1`**；自签证书场景下脚本会明确告警说明原因。
+- **UDP 与端口冲突**：YAML 写 `udp: true` 和 `udp-over-tcp: true`（Naive 出站通过 UDP over TCP 承载 UDP 流量）。端口占用与冲突检测按节点实际 `network` 分别检查 TCP、UDP 或两者，改端口（`[5]` → `3)`）与切换监听协议时都会做端口冲突自检。
+- **中转侧用法**：主面板创建的 Naive 节点可以在 `[18]` 中导出为落地 Token，也可以被选中克隆为中转入口（按 `.network` 判定监听网络并做提交前冲突复检，Clash `ca` 随原节点证书沿用）。新建中转入口的交互菜单仍为原有 5 种协议，未单独增加 Naive 新建入口项。
 
 ## 第三方节点导入
 
@@ -238,9 +263,11 @@ sing-box 中 HTTPS 代理的出站类型仍为 `http`，通过 `tls.enabled: tru
 
 新版 Token 使用 AES-256-CBC + PBKDF2，并把密文与口令分开显示；加密的载荷是带 `token_version` 的信封，含凭据编号、落地节点与作用域。旧版 `ENC`、Base64 与裸 outbound Token 仍可兼容导入，但会给出安全警告。
 
-当前文档化的 Token 兼容范围是：原生 TCP/Reality/WS 类型的 VLESS、Trojan-WS、经典 Shadowsocks、Hysteria2、TUIC 和 AnyTLS。SS2022 会从 Token 列表中隐藏；VLESS gRPC、Any-Reality、ShadowTLS 组合和 SOCKS5 不应视为已保证的 Token 导出类型。
+当前文档化的 Token 兼容范围是：原生 TCP/Reality/WS 类型的 VLESS、Trojan-WS、经典 Shadowsocks、Hysteria2、TUIC、AnyTLS 和 Naive。SS2022 会从 Token 列表中隐藏；VLESS gRPC、Any-Reality、ShadowTLS 组合和 SOCKS5 不应视为已保证的 Token 导出类型。
 
-凭据作用域让撤销粒度落在单条链路上：直连客户端使用的用户不受影响，删除一条中转链路的专属用户即可收回该链路的落地权限，落地机 `[18]` → `[9]` 提供对应入口。根密码型 Shadowsocks 与 HTTP/HTTPS 代理入口没有 `users[]`，仍复用节点自身凭据，撤销只能靠修改节点密码。
+凭据作用域让撤销粒度落在单条链路上：直连客户端使用的用户不受影响，删除一条中转链路的专属用户即可收回该链路的落地权限，落地机 `[18]` → `[9]` 提供对应入口。Naive（凭据含 `username`）、根密码型 Shadowsocks 与 HTTP/HTTPS 代理入口不追加专属用户，Token 复用节点自身凭据，撤销只能靠修改节点密码。
+
+Naive 落地 Token 的证书与出站约束：Naive 出站（Chromium Cronet）拒绝 `tls.insecure`，也不接受 `alpn`、`uTLS` 等字段，脚本绝不会在 Naive 出站里写 `insecure`。证书为公网可信且覆盖 SNI 时由系统 CA 正常校验；自签/未受信证书时改为把服务端证书 PEM 内嵌到出站 `tls.certificate` 作为固定信任根，且要求证书名称（SAN/CN）覆盖连接所用 SNI，否则拒绝生成 Token 并提示改用公网可信证书或修正 SNI。出站同时启用 `udp_over_tcp` 以承载 UDP；若 Naive 入站仅监听 UDP（HTTP/3），出站自动启用 `quic: true` 匹配。使用方核心需为带 Naive 出站能力的版本并具备 `libcronet.so`（脚本安装的 v1.14 官方 purego 核心已满足）。
 
 ### 方式二：第三方落地节点
 
@@ -257,7 +284,7 @@ sing-box 中 HTTPS 代理的出站类型仍为 `http`，通过 `tls.enabled: tru
 可选中转入口：
 
 - VLESS + TCP + Reality + Vision
-- Hysteria2（可选 Salamander QUIC 混淆和端口跳跃；混淆密码会同步写入分享链接与 Clash/Mihomo 配置）
+- Hysteria2（可选关闭 / Salamander / Gecko QUIC 混淆与端口跳跃；Gecko 支持自定义包长（默认 512–1200），混淆类型与包长同步写入分享链接和 Clash/Mihomo 配置）
 - TUIC v5
 - AnyTLS
 - Shadowsocks `aes-256-gcm`
@@ -329,6 +356,7 @@ Xray 与 sing-box 使用独立的服务和 JSON 配置，但共享 `/usr/local/e
 | --- | --- |
 | `/usr/local/bin/sb` | 主脚本快捷命令 |
 | `/usr/local/bin/sing-box` | sing-box 核心 |
+| `/usr/local/bin/libcronet.so` | Naive 出站所需的 Cronet 共享库（purego 核心包附带时随核心安装/回滚到同目录） |
 | `/usr/local/bin/xray` | Xray 核心 |
 | `/usr/local/etc/sing-box/config.json` | sing-box 主节点配置 |
 | `/usr/local/etc/sing-box/relay.json` | 中转和用户态端口转发配置 |
@@ -336,7 +364,7 @@ Xray 与 sing-box 使用独立的服务和 JSON 配置，但共享 `/usr/local/e
 | `/usr/local/etc/sing-box/metadata.json` | 主节点元数据和分享链接 |
 | `/usr/local/etc/sing-box/node-region.cache` | 节点命名使用的地区旗帜与地区名缓存 |
 | `/usr/local/etc/sing-box/machine-id` | 节点命名使用的机器ID |
-| `/usr/local/etc/sing-box/core-version.lock` | 固定版 `1.13.21` 的持久升级锁 |
+| `/usr/local/etc/sing-box/core-version.lock` | 旧版固定版遗留的锁文件（新版启动、进入 `[15]` 或核心更新时自动清理） |
 | `/usr/local/etc/sing-box/relay.d/` | 中转、端口转发和辅助状态 |
 | `/usr/local/etc/sing-box/warp/registration.json` | WARP 设备注册信息（私钥与 token，`0600`） |
 | `/usr/local/etc/sing-box/warp/rules.json` | WARP 域名 / IP 分流清单 |
@@ -712,3 +740,13 @@ Xray 与 sing-box 使用独立的服务和 JSON 配置，但共享 `/usr/local/e
 - 交互统一：`[3]` 类型菜单、落地节点选择、入口协议与节点名称在无效输入时重试并给出 `[0] 返回`；stdin 关闭时逐级返回而不是空转。
 - `tests/test_multi_ip.sh` 增加中转地址块与主面板的一致性断言；`tests/test_relay_scope.sh` 增加候选过滤、`inbound_owned` 缺省语义、复用链路写入/删除/清空用例。
 - `advanced_relay.sh` 菜单版本 v34，`singbox.sh` v136。
+
+### v141：跟随最新稳定核心与 Hy2 / Naive 兼容
+
+- 移除 sing-box 固定版 `1.13.21` 安装选项，核心安装/更新统一跟随官方最新稳定版；旧版遗留的 `core-version.lock` 固定锁文件在脚本启动、进入 `[15]` 或执行核心更新时自动清理。
+- 官方 purego 核心包内置 Naive 出站并附带 `libcronet.so`：安装核心时自动提取并放到与 `sing-box` 同目录，替换前校验、失败回滚与中断残留清理均同步覆盖该共享库（原有库被恢复、原无库则移除新库，提交后清理 `.libcronet.rollback.*`）。
+- Hysteria2 支持 sing-box 1.14 的 Gecko 混淆与包长（`min_packet_size` / `max_packet_size`）以及 `bbr_profile`（`standard` / `conservative` / `aggressive`）：服务端、分享链接（非默认包长附扩展参数）、Mihomo `clash.yaml`（`obfs-min-packet-size` / `obfs-max-packet-size` / `bbr-profile`）、节点修改与批量创建同步支持，切换/关闭混淆时清理旧包长与 BBR 字段；`advanced_relay.sh` 新建 Hy2 入口支持 Gecko，落地 Hy2 出站透传 Gecko 包长、`bbr_profile`、`hop_interval` / `hop_interval_max`，并对 Ed25519 证书自动设置 `disable_chrome_parrot: true` 避免 Chrome QUIC 指纹握手失败。
+- 新增 Naive 服务端节点（`type: "naive"`）：默认双协议监听 TCP/HTTP2 与 UDP/HTTP3（`network` 省略），可改仅 TCP 或仅 UDP 及 QUIC 拥塞控制（`bbr`/`cubic`/`reno`），支持 `[5]` 修改凭据、SNI/证书、监听协议与 `[20]` / `[21]` SNI/证书同步、批量创建；Mihomo YAML 输出 `protocol`、`udp`、`udp-over-tcp`，自签证书内嵌 `ca` 而不写 `skip-cert-verify`，分享链接不带 `insecure`。
+- 中转兼容：`advanced_relay.sh` 支持 Naive 落地 Token（内嵌 `tls.certificate` 固定信任根或系统 CA 校验，绝不写 `insecure`；复用节点凭据）与克隆主面板 Naive 节点作为入口（按 `network` 做 TCP/UDP 端口冲突判定），Naive 纳入落地 UDP 能力矩阵。
+- 新增 `tests/test_core14_features.sh` 并纳入 CI 的 `bash -n` 与测试列表。
+- `advanced_relay.sh` 菜单版本 v39，`singbox.sh` v141。

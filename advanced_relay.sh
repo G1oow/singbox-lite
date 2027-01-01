@@ -533,7 +533,7 @@ _json_config_port_conflict() {
             if (.network? == "udp" or .type == "hysteria2" or .type == "tuic") then false else true end;
         def uses_udp:
             if .network? == "tcp" then false
-            elif (.type == "hysteria2" or .type == "tuic" or .type == "shadowsocks" or .type == "socks" or .type == "direct") then true
+            elif (.type == "hysteria2" or .type == "tuic" or .type == "shadowsocks" or .type == "socks" or .type == "direct" or .type == "naive") then true
             else false end;
         any(.inbounds[]?;
             (.tag // "") != $exclude
@@ -2092,7 +2092,7 @@ _relay_scope_user_name() { printf 'relay-%s' "$1"; }
 _relay_token_type_supported() { # 协议类型
     # 与 _landing_config 的出站构造器共用同一份清单：先判类型，绑定才不会白做。
     case "${1:-}" in
-        vless|shadowsocks|trojan|hysteria2|tuic|anytls) return 0 ;;
+        vless|shadowsocks|trojan|hysteria2|tuic|anytls|naive) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -2775,10 +2775,22 @@ _landing_config() {
             if [ -n "$landing_sni" ] && ! _relay_tls_cert_matches_name "$landing_cert" "$landing_sni"; then
                 tls_policy="insecure"
                 policy_noted=1
-                _warn "落地节点 ${tag} 的证书不覆盖 ${landing_sni}：本次仍跳过证书校验；把 SNI 改成证书域名才能启用严格校验。"
+                if [ "$type" = "naive" ]; then
+                    _warn "落地节点 ${tag} 的证书不覆盖 ${landing_sni}：Naive 不支持跳过校验，内嵌信任根也会握手失败，请改用证书域名作为 SNI。"
+                else
+                    _warn "落地节点 ${tag} 的证书不覆盖 ${landing_sni}：本次仍跳过证书校验；把 SNI 改成证书域名才能启用严格校验。"
+                fi
             fi
         fi
-        [ -n "$policy_noted" ] || _relay_tls_policy_notice "$tls_policy" "落地节点 ${tag} "
+        if [ "$type" = "naive" ]; then
+            if [ "$tls_policy" = "strict" ]; then
+                _info "落地节点 ${tag} 证书公网可信，Naive 出站将正常校验证书身份。"
+            elif [ -z "$policy_noted" ]; then
+                _warn "Naive 不支持跳过证书验证：Token 将内嵌服务端证书 (tls.certificate) 作为信任根，而非使用 insecure。"
+            fi
+        else
+            [ -n "$policy_noted" ] || _relay_tls_policy_notice "$tls_policy" "落地节点 ${tag} "
+        fi
     fi
     _info "正在构造全协议中转 Token..."
     local outbound_json=""
@@ -2985,18 +2997,92 @@ _relay_resolve_sni() { # inbound JSON 端口 -> SNI
     printf '%s' "$sni"
 }
 
+# 以下 Hy2 辅助函数与主脚本口径一致，但独立实现以保证进阶转发脚本可脱离主脚本单独运行。
+_relay_hy2_obfs_json() { # 类型(salamander|gecko|空) 口令 [最小包长] [最大包长] -> obfs JSON 或 null
+    local type="${1:-}" pw="${2:-}" min="${3:-512}" max="${4:-1200}"
+    [ -n "$min" ] || min=512
+    [ -n "$max" ] || max=1200
+    case "$type" in
+        "") printf 'null'; return 0 ;;
+        salamander)
+            [ -n "$pw" ] || return 1
+            jq -cn --arg pw "$pw" '{type:"salamander",password:$pw}'
+            ;;
+        gecko)
+            [ -n "$pw" ] || return 1
+            [[ "$min" =~ ^[0-9]+$ && "$max" =~ ^[0-9]+$ ]] || return 1
+            [ "$min" -ge 1 ] && [ "$max" -le 65535 ] && [ "$min" -le "$max" ] || return 1
+            jq -cn --arg pw "$pw" --argjson min "$min" --argjson max "$max" \
+                '{type:"gecko",password:$pw,min_packet_size:$min,max_packet_size:$max}'
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+# 分享链接 obfs 查询串（以 & 开头或空串）：默认 512-1200 不输出扩展包长参数，保持标准 URI 兼容。
+_relay_hy2_obfs_link_params() { # 类型 口令 [最小包长] [最大包长]
+    local type="${1:-}" pw="${2:-}" min="${3:-512}" max="${4:-1200}" out=""
+    [ -n "$min" ] || min=512
+    [ -n "$max" ] || max=1200
+    [ -n "$pw" ] || return 0
+    [ -n "$type" ] || type="salamander"
+    case "$type" in
+        salamander) ;;
+        gecko)
+            [[ "$min" =~ ^[0-9]+$ && "$max" =~ ^[0-9]+$ ]] || return 1
+            [ "$min" -ge 1 ] && [ "$max" -le 65535 ] && [ "$min" -le "$max" ] || return 1
+            ;;
+        *) return 1 ;;
+    esac
+    out="&obfs=${type}&obfs-password=$(_url_encode "$pw")"
+    if [ "$type" = "gecko" ] && { [ "$min" != "512" ] || [ "$max" != "1200" ]; }; then
+        out="${out}&minPacketSize=${min}&maxPacketSize=${max}"
+    fi
+    printf '%s' "$out"
+}
+
+_relay_hy2_clash_obfs_json() { # inbound 的 .obfs 对象 -> Mihomo Clash obfs 字段对象（无混淆输出 {}）
+    printf '%s' "${1:-null}" | jq -c '
+        if . == null or ((.type // "") == "") then {}
+        else {obfs: .type, "obfs-password": .password}
+            + (if .type == "gecko" then
+                 {"obfs-min-packet-size": (.min_packet_size // 512), "obfs-max-packet-size": (.max_packet_size // 1200)}
+               else {} end)
+        end'
+}
+
+_relay_hy2_bbr_valid() { # bbr_profile -> 0 合法 / 1 非法
+    case "${1:-}" in ""|standard|conservative|aggressive) return 0 ;; *) return 1 ;; esac
+}
+
+# Chrome QUIC 指纹不声明 Ed25519 支持：对端是 Ed25519 证书时必须关闭 Chrome parrot，否则握手失败。
+_relay_cert_is_ed25519() { # 证书文件 -> 0 表示公钥为 Ed25519
+    local cert="${1:-}" txt=""
+    [ -n "$cert" ] && [ -r "$cert" ] || return 1
+    txt=$(openssl x509 -in "$cert" -noout -pubkey 2>/dev/null | openssl pkey -pubin -text -noout 2>/dev/null) || return 1
+    printf '%s' "$txt" | grep -qi 'ED25519'
+}
+
+# Naive 入站 .network 是 NetworkList（字符串或数组），内部端口判定统一归一为 tcp / udp / tcp+udp。
+_relay_naive_network_mode() { # naive inbound JSON -> tcp|udp|tcp+udp
+    printf '%s' "${1:-{\}}" | jq -r '(.network // ["tcp","udp"]) | (if type == "array" then . else [.] end) | if (index("tcp") != null and index("udp") != null) then "tcp+udp" elif index("udp") != null then "udp" else "tcp" end' 2>/dev/null
+}
+
 # 落地侧 6 种协议统一从这里出站：调用方只给「节点 + 连接地址 + 端口」。
-_relay_render_landing_outbound() { # inbound JSON 连接地址 端口 [来源 main|relay] [节点 tag] [TLS 策略 strict|insecure]
+# 落地侧协议统一从这里出站：调用方只给「节点 + 连接地址 + 端口」，Hy2 增强参数由 hy2 渲染器处理。
+_relay_render_landing_outbound() { # inbound JSON 连接地址 端口 [来源 main|relay] [节点 tag] [TLS 策略 strict|insecure] [chrome_parrot] [bbr_profile] [hop_interval] [hop_interval_max]
     local node="${1:-}" addr="${2:-}" port="${3:-}" source="${4:-main}" tag="${5:-}" tls_policy="${6:-insecure}"
+    local chrome_parrot="${7:-auto}" bbr_profile="${8:-}" hop_interval="${9:-}" hop_interval_max="${10:-}"
     local type=""
     type=$(printf '%s' "$node" | jq -r '.type // ""' 2>/dev/null)
     case "$type" in
         vless) _relay_render_landing_vless "$node" "$addr" "$port" "$source" "$tag" "$tls_policy" ;;
         shadowsocks) _relay_render_landing_shadowsocks "$node" "$addr" "$port" ;;
         trojan) _relay_render_landing_trojan "$node" "$addr" "$port" "$tls_policy" ;;
-        hysteria2) _relay_render_landing_hysteria2 "$node" "$addr" "$port" "$tls_policy" ;;
+        hysteria2) _relay_render_landing_hysteria2 "$node" "$addr" "$port" "$tls_policy" "$chrome_parrot" "$bbr_profile" "$hop_interval" "$hop_interval_max" ;;
         tuic) _relay_render_landing_tuic "$node" "$addr" "$port" "$tls_policy" ;;
         anytls) _relay_render_landing_anytls "$node" "$addr" "$port" "$tls_policy" ;;
+        naive) _relay_render_landing_naive "$node" "$addr" "$port" "$tls_policy" ;;
         *) return 1 ;;
     esac
 }
@@ -3083,20 +3169,66 @@ _relay_render_landing_trojan() { # inbound JSON 连接地址 端口 [TLS 策略]
     _relay_render_landing_ws "$out" "$node" "$port" "$sni"
 }
 
-_relay_render_landing_hysteria2() { # inbound JSON 连接地址 端口 [TLS 策略]
+_relay_render_landing_hysteria2() { # inbound JSON 连接地址 端口 [TLS 策略] [chrome_parrot auto|on|off] [bbr_profile] [hop_interval] [hop_interval_max]
     local node="${1:-}" addr="${2:-}" port="${3:-}" tls_policy="${4:-insecure}"
-    local password="" sni="" obfs_type="" obfs_pw="" out=""
+    local chrome_parrot="${5:-auto}" bbr_profile="${6:-}" hop_interval="${7:-}" hop_interval_max="${8:-}"
+    local password="" sni="" out="" cert_path="" obfs_json="null" node_bbr=""
     password=$(printf '%s' "$node" | jq -r '.users[0].password // ""' 2>/dev/null)
     [ -n "$password" ] || return 1
     sni=$(_relay_resolve_sni "$node" "$port")
-    obfs_type=$(printf '%s' "$node" | jq -r '.obfs.type // ""' 2>/dev/null)
-    obfs_pw=$(printf '%s' "$node" | jq -r '.obfs.password // ""' 2>/dev/null)
+    obfs_json=$(printf '%s' "$node" | jq -c '.obfs // null' 2>/dev/null) || return 1
+    # 无有效混淆口令时视为未开启，避免下发残缺 obfs 对象导致核心拒绝启动；Gecko 包长随原对象完整透传。
+    printf '%s' "$obfs_json" | jq -e '((.type // "") != "") and ((.password // "") != "")' >/dev/null 2>&1 || obfs_json="null"
+
+    if [ -z "$bbr_profile" ]; then
+        node_bbr=$(printf '%s' "$node" | jq -r '.bbr_profile // ""' 2>/dev/null)
+        bbr_profile="$node_bbr"
+    fi
+    _relay_hy2_bbr_valid "$bbr_profile" || return 1
+    [ "$bbr_profile" = "standard" ] && bbr_profile=""
+
+    if [ -z "$hop_interval" ]; then
+        hop_interval=$(printf '%s' "$node" | jq -r 'if .hop_interval != null then (.hop_interval | tostring) else "" end' 2>/dev/null)
+    fi
+    if [ -z "$hop_interval_max" ]; then
+        hop_interval_max=$(printf '%s' "$node" | jq -r 'if .hop_interval_max != null then (.hop_interval_max | tostring) else "" end' 2>/dev/null)
+    fi
+    # badoption.Duration 的裸整数单位是毫秒，纯数字参数统一按秒拼接单位更符合跳端口直觉。
+    [[ "$hop_interval" =~ ^[0-9]+$ ]] && hop_interval="${hop_interval}s"
+    [[ "$hop_interval_max" =~ ^[0-9]+$ ]] && hop_interval_max="${hop_interval_max}s"
+    if [ -n "$hop_interval" ]; then
+        printf '%s' "$hop_interval" | grep -qE '^[0-9]+(ns|us|ms|s|m|h)([0-9]+(ns|us|ms|s|m|h))*$' || return 1
+    fi
+    if [ -n "$hop_interval_max" ]; then
+        printf '%s' "$hop_interval_max" | grep -qE '^[0-9]+(ns|us|ms|s|m|h)([0-9]+(ns|us|ms|s|m|h))*$' || return 1
+    fi
+
     out=$(jq -n --arg ip "$addr" --arg p "$port" --arg pw "$password" --arg sni "$sni" \
         '{"type":"hysteria2","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"password":$pw,"tls":{"enabled":true,"server_name":$sni,"alpn":["h3"]}}') || return 1
     out=$(_relay_tls_stamp_outbound "$out" "$tls_policy") || return 1
-    if [ -n "$obfs_type" ] && [ -n "$obfs_pw" ]; then
-        out=$(printf '%s' "$out" | jq --arg ot "$obfs_type" --arg op "$obfs_pw" '.obfs = {type:$ot, password:$op}') || return 1
-    fi
+    out=$(printf '%s' "$out" | jq -c --argjson obfs "$obfs_json" --arg bbr "$bbr_profile" \
+        --arg hi "$hop_interval" --arg himax "$hop_interval_max" '
+        if $obfs != null then .obfs = $obfs else . end
+        | if $bbr != "" then .bbr_profile = $bbr else . end
+        | if $hi != "" then .hop_interval = $hi else . end
+        | if $himax != "" then .hop_interval_max = $himax else . end
+    ') || return 1
+
+    case "$chrome_parrot" in
+        off|false|0)
+            out=$(printf '%s' "$out" | jq -c '.disable_chrome_parrot = true') || return 1
+            ;;
+        on|true|1)
+            ;;
+        auto|"")
+            cert_path=$(printf '%s' "$node" | jq -r '.tls.certificate_path // ""' 2>/dev/null | tr -d '\r')
+            if [ -n "$cert_path" ] && _relay_cert_is_ed25519 "$cert_path"; then
+                out=$(printf '%s' "$out" | jq -c '.disable_chrome_parrot = true') || return 1
+                _warn "检测到落地证书为 Ed25519：Chrome QUIC 指纹不支持 Ed25519（官方文档明确会握手失败），已自动设置 disable_chrome_parrot=true。"
+            fi
+            ;;
+        *) return 1 ;;
+    esac
     printf '%s' "$out"
 }
 
@@ -3122,11 +3254,47 @@ _relay_render_landing_anytls() { # inbound JSON 连接地址 端口 [TLS 策略]
     _relay_tls_stamp_outbound "$out" "$tls_policy"
 }
 
+# Naive 出站基于 Chromium Cronet：不支持 insecure/alpn/uTLS，自签证书只能内嵌 tls.certificate 固定信任根。
+# 入站侧 certificate_path 是落地机本地路径，绝不能原样写进出站；且 UDP 通过 udp_over_tcp (UoT) 承载。
+_relay_render_landing_naive() { # inbound JSON 连接地址 端口 [TLS 策略 strict|insecure]
+    local node="${1:-}" addr="${2:-}" port="${3:-}" tls_policy="${4:-insecure}"
+    local username="" password="" sni="" cert_path="" pem="" quic_mode="false" out=""
+    IFS=$'\t' read -r username password <<< \
+        "$(printf '%s' "$node" | jq -r '[(.users[0].username // ""), (.users[0].password // "")] | @tsv' 2>/dev/null)"
+    [ -n "$username" ] && [ -n "$password" ] || return 1
+    sni=$(_relay_resolve_sni "$node" "$port")
+    # 入站仅监听 UDP(HTTP/3) 时出站必须启用 quic，其余情况走默认 HTTP/2(TCP)；UDP 统一由 UoT 承载。
+    quic_mode=$(printf '%s' "$node" | jq -r '(.network // ["tcp","udp"]) | (if type == "array" then . else [.] end) | if index("tcp") != null then "false" else "true" end' 2>/dev/null)
+    [ "$quic_mode" = "true" ] || quic_mode="false"
+    out=$(jq -n --arg ip "$addr" --arg p "$port" --arg u "$username" --arg pw "$password" --arg sni "$sni" --argjson quic "$quic_mode" \
+        '{type:"naive",tag:"TEMP_TAG",server:$ip,server_port:($p|tonumber),username:$u,password:$pw,udp_over_tcp:{enabled:true},tls:{enabled:true,server_name:$sni}}
+         | if $quic then .quic = true else . end') || return 1
+    if [ "$tls_policy" != "strict" ]; then
+        cert_path=$(printf '%s' "$node" | jq -r '.tls.certificate_path // ""' 2>/dev/null | tr -d '\r')
+        if [ -z "$cert_path" ] || [ ! -r "$cert_path" ]; then
+            _error "Naive 落地不支持跳过证书验证 (insecure)：服务端证书不可读 (${cert_path:-空})，请改用公网可信证书。"
+            return 1
+        fi
+        if ! _relay_tls_cert_matches_name "$cert_path" "$sni"; then
+            _error "Naive 落地不支持跳过证书验证：证书 ${cert_path} 不覆盖 SNI ${sni}，请把 SNI 改为证书域名或更换证书。"
+            return 1
+        fi
+        pem=$(cat "$cert_path" 2>/dev/null)
+        if ! printf '%s' "$pem" | grep -q 'BEGIN CERTIFICATE'; then
+            _error "读取 Naive 落地证书 PEM 失败: ${cert_path}"
+            return 1
+        fi
+        out=$(printf '%s' "$out" | jq -c --arg pem "$pem" '.tls.certificate = [$pem]') || return 1
+    fi
+    printf '%s' "$out"
+}
+
 # 入口侧两种表示共用同一份凭据：先出 inbound 与分享链接，再由同一份信封推 Clash proxy，
 # 密码因此只生成一次，不会出现「链接能用、Clash 配置对不上」。
-_relay_render_entry_inbound() { # 入口协议 tag 端口 SNI 证书 私钥 连接地址 节点名 [obfs口令] [跳跃范围] [TLS 策略]
+_relay_render_entry_inbound() { # 入口协议 tag 端口 SNI 证书 私钥 连接地址 节点名 [obfs口令] [跳跃范围] [TLS 策略] [hy2混淆类型|naive网络] [min包长] [max包长]
     local proto="${1:-}" tag="${2:-}" port="${3:-}" sni="${4:-}" cert="${5:-}" key="${6:-}"
     local link_ip="${7:-}" name="${8:-}" obfs="${9:-}" hop="${10:-}" tls_policy="${11:-insecure}"
+    local obfs_type="${12:-}" obfs_min="${13:-512}" obfs_max="${14:-1200}"
     # pin_param 由 Hysteria2 与 AnyTLS 共用，必须在这里统一声明为 local，
     # 否则从 AnyTLS 分支赋值时会漏成全局变量。
     local inbound="" link="" extra='{}' pin_param=""
@@ -3146,18 +3314,23 @@ _relay_render_entry_inbound() { # 入口协议 tag 端口 SNI 证书 私钥 连�
             ;;
         hysteria2)
             local password="" obfs_param="" hop_param="" pin_param="" insecure_param=""
+            local obfs_obj="null" obfs_kind="$obfs_type"
             password=$("$SINGBOX_BIN" generate rand --hex 16) || return 1
-            [ -n "$obfs" ] && obfs_param="&obfs=salamander&obfs-password=$(_url_encode "$obfs")"
+            if [ -n "$obfs" ]; then
+                [ -n "$obfs_kind" ] || obfs_kind="salamander"
+                obfs_obj=$(_relay_hy2_obfs_json "$obfs_kind" "$obfs" "$obfs_min" "$obfs_max") || return 1
+                obfs_param=$(_relay_hy2_obfs_link_params "$obfs_kind" "$obfs" "$obfs_min" "$obfs_max") || return 1
+            fi
             [ -n "$hop" ] && hop_param="&mport=${hop}"
             if [ "$tls_policy" = "insecure" ]; then
                 insecure_param="&insecure=1"
                 pin_param=$(_relay_tls_pin_param "$cert" pinSHA256)
             fi
-            inbound=$(jq -n --arg t "$tag" --arg p "$port" --arg pw "$password" --arg op "$obfs" \
+            inbound=$(jq -n --arg t "$tag" --arg p "$port" --arg pw "$password" --argjson obfs "$obfs_obj" \
                 --arg sn "$sni" --arg cert "$cert" --arg key "$key" \
-                '{"type":"hysteria2","tag":$t,"listen":"::","listen_port":($p|tonumber),"users":[{"password":$pw}],"tls":{"enabled":true,"server_name":$sn,"alpn":["h3"],"certificate_path":$cert,"key_path":$key}} | if $op != "" then .obfs={type:"salamander",password:$op} else . end') || return 1
+                '{"type":"hysteria2","tag":$t,"listen":"::","listen_port":($p|tonumber),"users":[{"password":$pw}],"tls":{"enabled":true,"server_name":$sn,"alpn":["h3"],"certificate_path":$cert,"key_path":$key}} | if $obfs != null then .obfs=$obfs else . end') || return 1
             link="hysteria2://${password}@${link_ip}:${port}?sni=${sni}${insecure_param}&up=10000&down=10000${obfs_param}${hop_param}${pin_param}#$(_url_encode "$name")"
-            extra=$(jq -cn --arg op "$obfs" --arg hop "$hop" '{obfs_password:$op, port_range:$hop}')
+            extra=$(jq -cn --arg op "$obfs" --arg ot "$obfs_kind" --arg hop "$hop" '{obfs_password:$op, port_range:$hop} | if $op != "" then .obfs_type=$ot else . end')
             ;;
         tuic)
             local uuid="" password=""
@@ -3192,6 +3365,24 @@ _relay_render_entry_inbound() { # 入口协议 tag 端口 SNI 证书 私钥 连�
             userinfo=$(printf '%s' "${method}:${password}" | base64 | tr -d '\n\r ' | tr '+/' '-_' | tr -d '=')
             link="ss://${userinfo}@${link_ip}:${port}#$(_url_encode "$name")"
             ;;
+        naive)
+            # Naive 入站不写 tls.alpn：TCP 分支由核心自动设置 h2/http/1.1，HTTP/3 监听器自行处理 h3。
+            local na_user="" na_pw="" na_net="$obfs_type" na_scheme="naive+https" na_net_json="null"
+            case "$na_net" in
+                ""|tcp+udp) na_net="" ;;
+                tcp) na_net="tcp" ;;
+                udp) na_net="udp" ; na_scheme="naive+quic" ;;
+                *) return 1 ;;
+            esac
+            na_user="user$("$SINGBOX_BIN" generate rand --hex 3)" || return 1
+            na_pw=$("$SINGBOX_BIN" generate rand --hex 16) || return 1
+            [ -n "$na_net" ] && na_net_json=$(jq -cn --arg n "$na_net" '$n')
+            inbound=$(jq -n --arg t "$tag" --arg p "$port" --arg u "$na_user" --arg pw "$na_pw" \
+                --arg sn "$sni" --arg cert "$cert" --arg key "$key" --argjson net "$na_net_json" \
+                '{"type":"naive","tag":$t,"listen":"::","listen_port":($p|tonumber),"users":[{"username":$u,"password":$pw}],"tls":{"enabled":true,"server_name":$sn,"certificate_path":$cert,"key_path":$key}}
+                 | if $net != null then .network=$net else . end') || return 1
+            link="${na_scheme}://$(_url_encode "$na_user"):$(_url_encode "$na_pw")@${link_ip}:${port}?sni=$(_url_encode "$sni")#$(_url_encode "$name")"
+            ;;
         *) return 1 ;;
     esac
     [ -n "$inbound" ] && [ -n "$link" ] || return 1
@@ -3220,13 +3411,25 @@ _relay_render_entry_proxy() { # 入口协议 入口信封 JSON 连接地址 节�
                 '{name:$n,type:"vless",server:$s,port:($p|tonumber),uuid:$u,tls:true,udp:true,network:"tcp",flow:$flow,servername:$sn,"client-fingerprint":"chrome","reality-opts":{"public-key":$pbk,"short-id":$sid}}'
             ;;
         hysteria2)
+            local hy2_obfs_obj cobfs_json bbr_profile
             password=$(printf '%s' "$inbound" | jq -r '.users[0].password // ""')
             sn=$(printf '%s' "$inbound" | jq -r '.tls.server_name // ""')
-            obfs=$(printf '%s' "$envelope" | jq -r '.obfs_password // ""')
+            hy2_obfs_obj=$(printf '%s' "$inbound" | jq -c '.obfs // null')
+            if [ "$hy2_obfs_obj" = "null" ]; then
+                obfs=$(printf '%s' "$envelope" | jq -r '.obfs_password // ""')
+                if [ -n "$obfs" ]; then
+                    hy2_obfs_obj=$(jq -cn --arg op "$obfs" '{type:"salamander",password:$op}')
+                fi
+            fi
+            cobfs_json=$(_relay_hy2_clash_obfs_json "$hy2_obfs_obj") || return 1
+            bbr_profile=$(printf '%s' "$inbound" | jq -r '.bbr_profile // ""')
             hop=$(printf '%s' "$envelope" | jq -r '.port_range // ""')
             out=$(jq -n --arg n "$name" --arg s "$server" --arg p "$port" --arg pw "$password" --arg sn "$sn" \
-                --arg op "$obfs" --arg hop "$hop" \
-                '{name:$n,type:"hysteria2",server:$s,port:($p|tonumber),password:$pw,sni:$sn,alpn:["h3"]} | if $op != "" then .obfs="salamander" | .["obfs-password"]=$op else . end | if $hop != "" then .ports=$hop else . end') || return 1
+                --arg hop "$hop" --arg bbr "$bbr_profile" --argjson cobfs "$cobfs_json" \
+                '{name:$n,type:"hysteria2",server:$s,port:($p|tonumber),password:$pw,sni:$sn,alpn:["h3"]}
+                 | . * $cobfs
+                 | if $bbr != "" and $bbr != "standard" then ."bbr-profile" = $bbr else . end
+                 | if $hop != "" then .ports=$hop else . end') || return 1
             _relay_tls_stamp_proxy "$out" "$insecure"
             ;;
         tuic)
@@ -3250,6 +3453,25 @@ _relay_render_entry_proxy() { # 入口协议 入口信封 JSON 连接地址 节�
             jq -n --arg n "$name" --arg s "$server" --arg p "$port" --arg m "$method" --arg pw "$password" \
                 '{name:$n,type:"ss",server:$s,port:($p|tonumber),cipher:$m,password:$pw,udp:true}'
             ;;
+        naive)
+            local na_u="" na_pw="" na_proto="https" na_cert="" na_ca=""
+            na_u=$(printf '%s' "$inbound" | jq -r '.users[0].username // ""')
+            na_pw=$(printf '%s' "$inbound" | jq -r '.users[0].password // ""')
+            sn=$(printf '%s' "$inbound" | jq -r '.tls.server_name // ""')
+            [ -n "$na_u" ] && [ -n "$na_pw" ] || return 1
+            printf '%s' "$inbound" | jq -e '((.network // "") == "udp") or ((.network // []) == ["udp"])' >/dev/null 2>&1 && na_proto="quic"
+            out=$(jq -n --arg n "$name" --arg s "$server" --arg p "$port" --arg u "$na_u" --arg pw "$na_pw" --arg sn "$sn" --arg proto "$na_proto" \
+                '{name:$n,type:"naive",server:$s,port:($p|tonumber),username:$u,password:$pw,sni:$sn,protocol:$proto,udp:true,"udp-over-tcp":true}') || return 1
+            # Naive (Cronet) 不支持 skip-cert-verify：自签证书用 Mihomo 的 ca 固定信任根。
+            if [ "$insecure" = "true" ]; then
+                na_cert=$(printf '%s' "$inbound" | jq -r '.tls.certificate_path // ""' | tr -d '\r')
+                if [ -n "$na_cert" ] && [ -r "$na_cert" ]; then
+                    na_ca=$(cat "$na_cert" 2>/dev/null)
+                    [ -n "$na_ca" ] && out=$(printf '%s' "$out" | jq -c --arg ca "$na_ca" '.ca = $ca') || return 1
+                fi
+            fi
+            printf '%s' "$out"
+            ;;
         *) return 1 ;;
     esac
 }
@@ -3267,7 +3489,7 @@ _relay_udp_entry_capable() { # 入口协议
 
 _relay_udp_landing_capable() { # 落地协议（http 覆盖 http/https 代理）
     case "${1:-}" in
-        vless|shadowsocks|trojan|hysteria2|tuic) return 0 ;;
+        vless|shadowsocks|trojan|hysteria2|tuic|naive) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -3421,7 +3643,7 @@ _relay_prompt_new_entry() {
     local relay_choice="" relay_type="" listen_network="tcp"
     local listen_port="" entrance_sni="" node_name="" default_name
     local inbound_tag="" outbound_tag="" inbound_json="" link="" proxy_json="" envelope=""
-    local obfs_password="" port_range="" hop_start="" hop_end="" hop_conflict=""
+    local obfs_password="" port_range="" hop_start="" hop_end="" hop_conflict="" obfs_type="" obfs_min="512" obfs_max="1200"
     local detected_relay_ip="" relay_server_ip="" input_relay_ip="" link_ip=""
 
     # --- 选择中转入口协议 ---
@@ -3560,11 +3782,28 @@ _relay_prompt_new_entry() {
     # Hysteria2 的混淆与跳跃端口必须先问清再渲染：渲染器只做拼装，不读终端也不做冲突检测。
     if [ "$relay_type" = "hysteria2" ]; then
         local obfs_choice="" hop_choice=""
-        if ! read -r -p "是否为本 Hysteria2 中转入口开启 QUIC 流量混淆 (salamander)? (y/N): " obfs_choice; then
+        obfs_type=""; obfs_min="512"; obfs_max="1200"
+        echo "  Hysteria2 QUIC 流量混淆方式:  1) 关闭 (默认)  2) salamander  3) gecko"
+        if ! read -r -p "  请选择混淆方式 [1-3] (输入 y 等同于 salamander): " obfs_choice; then
             _cleanup_pending_relay_assets "$inbound_tag" "$listen_port" "" "$cert_path" "$key_path"
             return 1
         fi
-        if [[ "$obfs_choice" == "y" || "$obfs_choice" == "Y" ]]; then
+        case "$obfs_choice" in
+            2|salamander|y|Y) obfs_type="salamander" ;;
+            3|gecko)
+                obfs_type="gecko"
+                read -r -p "  Gecko 最小包长 (默认 512): " obfs_min || obfs_min="512"
+                read -r -p "  Gecko 最大包长 (默认 1200): " obfs_max || obfs_max="1200"
+                obfs_min=${obfs_min:-512}
+                obfs_max=${obfs_max:-1200}
+                if ! [[ "$obfs_min" =~ ^[0-9]+$ && "$obfs_max" =~ ^[0-9]+$ ]] || [ "$obfs_min" -lt 1 ] || [ "$obfs_max" -gt 65535 ] || [ "$obfs_min" -gt "$obfs_max" ]; then
+                    _warn "Gecko 包长无效 (需满足 1 <= 最小包长 <= 最大包长 <= 65535)，已回退默认 512-1200。"
+                    obfs_min="512"; obfs_max="1200"
+                fi
+                ;;
+            *) obfs_type="" ;;
+        esac
+        if [ -n "$obfs_type" ]; then
             obfs_password=$("$SINGBOX_BIN" generate rand --hex 16)
             if [[ ! "$obfs_password" =~ ^[0-9a-fA-F]{32}$ ]]; then
                 _error "生成 Hysteria2 QUIC 混淆密码失败"
@@ -3611,7 +3850,7 @@ _relay_prompt_new_entry() {
 
     # 入站、分享链接、Clash 节点由渲染器一次算出：三者共用同一份凭据，不会各生成一次而对不上。
     envelope=$(_relay_render_entry_inbound "$relay_type" "$inbound_tag" "$listen_port" "$entrance_sni" \
-        "$entry_cert" "$entry_key" "$link_ip" "$node_name" "$obfs_password" "$port_range" "$tls_policy") || envelope=""
+        "$entry_cert" "$entry_key" "$link_ip" "$node_name" "$obfs_password" "$port_range" "$tls_policy" "$obfs_type" "$obfs_min" "$obfs_max") || envelope=""
     if [ -z "$envelope" ]; then
         _error "无法生成中转入口配置"
         _cleanup_pending_relay_assets "$inbound_tag" "$listen_port" "${port_range:-}" "$cert_path" "$key_path"
@@ -3695,6 +3934,7 @@ _relay_clone_entry() { # $1=落地协议标签
     _relay_udp_matrix_print "$type" "$dest_label"
 
     case "$type" in hysteria2|tuic) listen_network="udp" ;; esac
+    [ "$type" = "naive" ] && listen_network=$(_relay_naive_network_mode "$src_inbound")
     while true; do
         read -r -p "  请输入新入口监听端口 (回车随机): " new_port || return 1
         [[ -z "$new_port" ]] && new_port=$(( $(od -An -tu2 -N2 /dev/urandom | tr -d ' ') % 40001 + 10000 ))
@@ -3863,6 +4103,9 @@ _finalize_relay_setup() {
     inbound_json=$(printf '%s' "$entry_json" | jq -c '.inbound')
     proxy_json=$(printf '%s' "$entry_json" | jq -c '.proxy')
     [[ "$relay_type" == "hysteria2" || "$relay_type" == "tuic" ]] && listen_network="udp"
+    if [ "$relay_type" = "naive" ] || printf '%s' "$inbound_json" | jq -e '.type == "naive"' >/dev/null 2>&1; then
+        listen_network=$(_relay_naive_network_mode "$inbound_json")
+    fi
     clone_source=$(printf '%s' "$entry_json" | jq -r '.clone_source // ""')
     # 克隆件的 inbound 写进 relay.json，与本模块自建的入口同属一份配置，删链路时一起收拾。
     inbound_owned="true"; entry_reused="false"
@@ -5992,7 +6235,7 @@ _menu() {
         echo -e "${CYAN}"
         echo "  ╔═══════════════════════════════════════╗"
         echo "  ║       singbox-lite 进阶转发管理       ║"
-        echo "  ║                (v38)                  ║"
+        echo "  ║                (v39)                  ║"
         echo "  ╚═══════════════════════════════════════╝"
         echo -e "${NC}"
 
