@@ -6,14 +6,13 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:
 umask 077
 
 # 基础路径定义
-export SCRIPT_VERSION="140"
+export SCRIPT_VERSION="141"
 export DEFAULT_SNI="www.amd.com"
 export WS_EARLY_DATA_SIZE="2560"
 export WS_EARLY_DATA_HEADER="Sec-WebSocket-Protocol"
 SELF_SCRIPT_PATH="$(readlink -f "$0")"
 SCRIPT_DIR="$(dirname "$SELF_SCRIPT_PATH")"
 SINGBOX_DIR="/usr/local/etc/sing-box"
-SINGBOX_FIXED_VERSION="1.13.21"
 SINGBOX_CORE_LOCK_FILE="${SINGBOX_DIR}/core-version.lock"
 GITHUB_RAW_BASE="https://raw.githubusercontent.com/G1oow/singbox-lite/main"
 SCRIPT_UPDATE_URL="${GITHUB_RAW_BASE}/singbox.sh"
@@ -101,7 +100,7 @@ _secure_state_permissions() {
     for path in \
         "$CONFIG_FILE" "$CLASH_YAML_FILE" "$METADATA_FILE" "$ARGO_METADATA_FILE" \
         "${SINGBOX_DIR}/relay.json" "${SINGBOX_DIR}/relay_links.json" \
-        "${SINGBOX_DIR}/relay_pf.json" "$SINGBOX_CORE_LOCK_FILE" "/usr/local/etc/xray/config.json" \
+        "${SINGBOX_DIR}/relay_pf.json" "/usr/local/etc/xray/config.json" \
         "/usr/local/etc/xray/metadata.json"; do
         [ -f "$path" ] && chmod 600 "$path" 2>/dev/null || true
     done
@@ -669,6 +668,7 @@ _check_port_in_singbox_file() {
     jq -e --argjson port "$port" --arg proto "$proto" --arg exclude "$exclude_tag" '
         def transports:
             if (.type == "hysteria2" or .type == "tuic") then ["udp"]
+            elif .type == "naive" then ((.network // "tcp+udp") | if type == "array" then . elif . == "tcp+udp" or . == "" then ["tcp", "udp"] else [.] end)
             elif (.type == "shadowsocks" or .type == "mixed") then ["tcp", "udp"]
             elif .type == "direct" then
                 ((.network // "tcp") | if . == "tcp+udp" then ["tcp", "udp"] else [.] end)
@@ -1173,7 +1173,7 @@ _check_combined_config_files() {
     [ -x "$binary" ] || { _error "sing-box 核心不可执行: $binary"; return 1; }
     [ -s "$main_config" ] || { _error "主配置不存在或为空: $main_config"; return 1; }
     [ -s "$relay_config" ] || { _error "中转配置不存在或为空: $relay_config"; return 1; }
-    "$binary" check -c "$main_config" -c "$relay_config"
+    LD_LIBRARY_PATH="$(dirname "$binary")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$binary" check -c "$main_config" -c "$relay_config"
 }
 
 # 将菜单中的传统 DNS 地址表示转换为 sing-box 1.12+ typed server。
@@ -1911,7 +1911,6 @@ _install_yq() {
 # --- 核心变量定义 ---
 export SINGBOX_DIR="/usr/local/etc/sing-box"
 export SINGBOX_BIN="/usr/local/bin/sing-box"
-export SINGBOX_FIXED_VERSION="1.13.21"
 export SINGBOX_CORE_LOCK_FILE="${SINGBOX_DIR}/core-version.lock"
 export YQ_BINARY="/usr/local/bin/yq"
 export CONFIG_FILE="${SINGBOX_DIR}/config.json"
@@ -2074,34 +2073,30 @@ _ensure_nftables() {
     return 0
 }
 
-_singbox_core_is_locked() {
-    [ -s "$SINGBOX_CORE_LOCK_FILE" ]
-}
-
-_write_singbox_core_lock() {
-    local tmp
-    mkdir -p "$SINGBOX_DIR" || return 1
-    tmp=$(mktemp "${SINGBOX_CORE_LOCK_FILE}.tmp.XXXXXX") || return 1
-    if ! printf '%s\n' "$SINGBOX_FIXED_VERSION" > "$tmp" \
-        || ! chmod 600 "$tmp" \
-        || ! mv -f "$tmp" "$SINGBOX_CORE_LOCK_FILE"; then
-        rm -f -- "$tmp"
-        return 1
+# 旧版脚本允许永久锁定 v1.13.21，会留下 core-version.lock。固定版选项移除后，
+# 必须在启动与进入核心菜单时清掉旧锁文件，避免老机器被旧标记误导或卡住。
+_cleanup_legacy_singbox_core_lock() {
+    local lock_file="${SINGBOX_CORE_LOCK_FILE:-/usr/local/etc/sing-box/core-version.lock}"
+    if [ -e "$lock_file" ] || [ -L "$lock_file" ]; then
+        rm -f -- "$lock_file" || { _warn "清理旧版核心固定锁失败: $lock_file"; return 1; }
+        _info "已解除旧版遗留的核心固定锁，当前版本策略为跟随最新稳定版。"
     fi
+    return 0
 }
 
 # 核心更新被 Ctrl+C / 断连 / OOM 打断时，会在 $(dirname "$SINGBOX_BIN") 留下
-# 接近核心大小的 .sing-box.new / .sing-box.rollback 文件。两种命名都带 PID，
-# 清理时据此判活：只动已死进程和本进程的残留，另一个仍在运行的面板实例
-# 正在使用的回滚副本不能被删掉。
+# .sing-box.new / .sing-box.rollback 以及 Naive 运行时库对应的 .libcronet.new /
+# .libcronet.rollback 文件。命名都带 PID，清理时据此判活：只动已死进程和本进程的
+# 残留，另一个仍在运行的面板实例正在使用的回滚副本不能被删掉。
 _singbox_core_leftover_pid() {
     local name="${1##*/}"
     case "$name" in
-        .sing-box.new.*|.sing-box.rollback.*) ;;
+        .sing-box.new.*) name="${name#.sing-box.new.}" ;;
+        .sing-box.rollback.*) name="${name#.sing-box.rollback.}" ;;
+        .libcronet.new.*) name="${name#.libcronet.new.}" ;;
+        .libcronet.rollback.*) name="${name#.libcronet.rollback.}" ;;
         *) return 1 ;;
     esac
-    name="${name#.sing-box.new.}"
-    name="${name#.sing-box.rollback.}"
     printf '%s' "${name%%.*}"
 }
 
@@ -2109,7 +2104,7 @@ _sweep_singbox_core_leftovers() {
     local core_dir leftover owner stale_dir stale_pid status=0
     core_dir="$(dirname "${SINGBOX_BIN:-/usr/local/bin/sing-box}")"
     if [ -d "$core_dir" ]; then
-        for leftover in "$core_dir"/.sing-box.new.* "$core_dir"/.sing-box.rollback.*; do
+        for leftover in "$core_dir"/.sing-box.new.* "$core_dir"/.sing-box.rollback.* "$core_dir"/.libcronet.new.* "$core_dir"/.libcronet.rollback.*; do
             [ -e "$leftover" ] || [ -L "$leftover" ] || continue
             owner=$(_singbox_core_leftover_pid "$leftover")
             if [[ "$owner" =~ ^[0-9]+$ ]] && [ "$owner" != "$$" ] && kill -0 "$owner" 2>/dev/null; then
@@ -2142,21 +2137,11 @@ _stage_singbox_core_backup() {
 
 _install_sing_box() {
     local requested_version="${1:-latest}"
-    local api_url requested_label
-    case "$requested_version" in
-        latest)
-            api_url="https://api.github.com/repos/SagerNet/sing-box/releases/latest"
-            requested_label="最新稳定版"
-            ;;
-        "$SINGBOX_FIXED_VERSION")
-            api_url="https://api.github.com/repos/SagerNet/sing-box/releases/tags/v${SINGBOX_FIXED_VERSION}"
-            requested_label="固定版 v${SINGBOX_FIXED_VERSION}"
-            ;;
-        *)
-            _error "不允许安装未授权的 sing-box 版本: ${requested_version}"
-            return 1
-            ;;
-    esac
+    if [ "$requested_version" != "latest" ]; then
+        _error "已取消固定版本安装选项，仅支持安装最新稳定版 sing-box: ${requested_version}"
+        return 1
+    fi
+    local api_url="https://api.github.com/repos/SagerNet/sing-box/releases/latest" requested_label="最新稳定版"
     _info "正在安装 ${requested_label} sing-box..."
     local arch=$(uname -m)
     local arch_tag
@@ -2196,10 +2181,6 @@ _install_sing_box() {
         return 1
     fi
     release_version="${release_tag#v}"
-    if [ "$requested_version" != "latest" ] && [ "$release_version" != "$requested_version" ]; then
-        _error "固定版响应不匹配：请求 v${requested_version}，实际为 ${release_tag}。"
-        return 1
-    fi
     if [ "$asset_count" != "1" ]; then
         _error "sing-box 官方发布中目标资产数量异常 (${asset_count:-无法解析})，已拒绝安装。"
         return 1
@@ -2260,6 +2241,17 @@ _install_sing_box() {
         return 1
     fi
     chmod 755 "$extracted_bin" || { rm -rf "$temp_dir"; return 1; }
+    # 1.14 官方 Linux purego 包已内置 Naive 出站（with_naive_outbound），但 Cronet
+    # 运行时需要同目录的 libcronet.so；先确认它贴近待检二进制，避免 check 阶段加载失败。
+    local extracted_libcronet staged_lib="" core_dir libcronet_target
+    extracted_libcronet=$(find "$temp_dir" -name libcronet.so -type f 2>/dev/null | head -n 1)
+    if [ -n "$extracted_libcronet" ]; then
+        if [ "$(dirname "$extracted_libcronet")" != "$(dirname "$extracted_bin")" ]; then
+            cp -- "$extracted_libcronet" "$(dirname "$extracted_bin")/libcronet.so" || { rm -rf "$temp_dir"; return 1; }
+            extracted_libcronet="$(dirname "$extracted_bin")/libcronet.so"
+        fi
+        chmod 755 "$extracted_libcronet" || { rm -rf "$temp_dir"; return 1; }
+    fi
     if ! "$extracted_bin" version >/dev/null 2>&1; then
         _error "下载的 sing-box 核心无法执行，已拒绝安装。"
         rm -rf "$temp_dir"
@@ -2288,8 +2280,10 @@ _install_sing_box() {
         fi
     fi
 
-    mkdir -p "$(dirname "$SINGBOX_BIN")" || { rm -rf "$temp_dir"; return 1; }
-    staged_bin=$(mktemp "$(dirname "$SINGBOX_BIN")/.sing-box.new.$$.XXXXXX") || { rm -rf "$temp_dir"; return 1; }
+    core_dir="$(dirname "$SINGBOX_BIN")"
+    libcronet_target="${core_dir}/libcronet.so"
+    mkdir -p "$core_dir" || { rm -rf "$temp_dir"; return 1; }
+    staged_bin=$(mktemp "${core_dir}/.sing-box.new.$$.XXXXXX") || { rm -rf "$temp_dir"; return 1; }
     rm -f -- "$staged_bin"
     if ! mv -f -- "$extracted_bin" "$staged_bin"; then
         # /var/tmp 与安装目录通常位于同一文件系统；跨文件系统时再退回
@@ -2302,20 +2296,50 @@ _install_sing_box() {
 
     SINGBOX_UPDATE_BACKUP=""
     SINGBOX_UPDATE_HAD_OLD="false"
+    SINGBOX_LIBCRONET_MANAGED="false"
+    SINGBOX_LIBCRONET_BACKUP=""
+    SINGBOX_LIBCRONET_HAD_OLD="false"
+    SINGBOX_LIBCRONET_TARGET="$libcronet_target"
+
+    if [ -n "$extracted_libcronet" ] && [ -f "$extracted_libcronet" ]; then
+        staged_lib=$(mktemp "${core_dir}/.libcronet.new.$$.XXXXXX") || { rm -f "$staged_bin"; rm -rf "$temp_dir"; return 1; }
+        rm -f -- "$staged_lib"
+        if ! mv -f -- "$extracted_libcronet" "$staged_lib" 2>/dev/null && ! cp -- "$extracted_libcronet" "$staged_lib"; then
+            rm -f -- "$staged_lib" "$staged_bin"; rm -rf -- "$temp_dir"; return 1
+        fi
+        chmod 755 "$staged_lib" || { rm -f "$staged_lib" "$staged_bin"; rm -rf "$temp_dir"; return 1; }
+        SINGBOX_LIBCRONET_MANAGED="true"
+        if [ -f "$libcronet_target" ]; then
+            SINGBOX_LIBCRONET_HAD_OLD="true"
+            SINGBOX_LIBCRONET_BACKUP="${core_dir}/.libcronet.rollback.$$"
+            _stage_singbox_core_backup "$SINGBOX_LIBCRONET_BACKUP" "$libcronet_target" || {
+                rm -f "$staged_lib" "$staged_bin"; rm -rf "$temp_dir"; return 1;
+            }
+        fi
+    fi
+
     if [ -f "$SINGBOX_BIN" ]; then
         SINGBOX_UPDATE_HAD_OLD="true"
-        SINGBOX_UPDATE_BACKUP="$(dirname "$SINGBOX_BIN")/.sing-box.rollback.$$"
+        SINGBOX_UPDATE_BACKUP="${core_dir}/.sing-box.rollback.$$"
         # 旧核回滚副本优先用硬链接，换核窗口内不再多占一份核心磁盘。
         _stage_singbox_core_backup "$SINGBOX_UPDATE_BACKUP" "$SINGBOX_BIN" || {
-            rm -f "$staged_bin"; rm -rf "$temp_dir"; return 1;
+            rm -f "${SINGBOX_LIBCRONET_BACKUP:-}" "$staged_bin"
+            [ -n "$staged_lib" ] && rm -f "$staged_lib"
+            rm -rf "$temp_dir"
+            return 1
         }
     fi
-    # 从这次 mv 起磁盘上的核心路径已属于新核，旧核只存在于回滚副本里；
-    # 中断处理据此判断是否需要恢复旧核。
+    # 从 mv 起磁盘上的核心与库路径开始属于新版本；中断处理统一走 _rollback_singbox_binary 成对恢复。
     SINGBOX_UPDATE_INFLIGHT=1
+    if [ -n "$staged_lib" ] && ! mv -f "$staged_lib" "$libcronet_target"; then
+        rm -f "$staged_lib" "$staged_bin"
+        _rollback_singbox_binary
+        rm -rf "$temp_dir"
+        return 1
+    fi
     if ! mv -f "$staged_bin" "$SINGBOX_BIN"; then
-        SINGBOX_UPDATE_INFLIGHT=0
-        rm -f "$staged_bin" "$SINGBOX_UPDATE_BACKUP"
+        rm -f "$staged_bin"
+        _rollback_singbox_binary
         rm -rf "$temp_dir"
         return 1
     fi
@@ -2323,6 +2347,9 @@ _install_sing_box() {
     rm -rf "$temp_dir"
     _release_install_cache
     SINGBOX_STAGED_VERSION="$release_version"
+    if [ "$SINGBOX_LIBCRONET_MANAGED" = "true" ]; then
+        _info "已同步部署 Naive 出站运行时库: ${libcronet_target}"
+    fi
     _success "sing-box v${release_version} 已安全暂存: ${SINGBOX_BIN}"
 }
 
@@ -2332,13 +2359,25 @@ _rollback_singbox_binary() {
     elif [ "${SINGBOX_UPDATE_HAD_OLD:-false}" != "true" ]; then
         rm -f "$SINGBOX_BIN"
     fi
+    if [ "${SINGBOX_LIBCRONET_MANAGED:-false}" = "true" ]; then
+        local lib_target="${SINGBOX_LIBCRONET_TARGET:-$(dirname "$SINGBOX_BIN")/libcronet.so}"
+        if [ "${SINGBOX_LIBCRONET_HAD_OLD:-false}" = "true" ] && [ -s "${SINGBOX_LIBCRONET_BACKUP:-}" ]; then
+            mv -f "$SINGBOX_LIBCRONET_BACKUP" "$lib_target" && chmod 755 "$lib_target"
+        elif [ "${SINGBOX_LIBCRONET_HAD_OLD:-false}" != "true" ]; then
+            rm -f "$lib_target"
+        fi
+    fi
     SINGBOX_UPDATE_BACKUP=""
+    SINGBOX_LIBCRONET_BACKUP=""
     SINGBOX_UPDATE_INFLIGHT=0
 }
 
 _commit_singbox_binary() {
     [ -n "${SINGBOX_UPDATE_BACKUP:-}" ] && rm -f "$SINGBOX_UPDATE_BACKUP"
+    [ -n "${SINGBOX_LIBCRONET_BACKUP:-}" ] && rm -f "$SINGBOX_LIBCRONET_BACKUP"
     SINGBOX_UPDATE_BACKUP=""
+    SINGBOX_LIBCRONET_BACKUP=""
+    SINGBOX_LIBCRONET_MANAGED="false"
     SINGBOX_UPDATE_INFLIGHT=0
 }
 
@@ -4595,6 +4634,66 @@ _reality_handshake_align_camouflage() {
 # 注意: _atomic_modify_json, _atomic_modify_yaml, _get_proxy_field, _add_node_to_yaml, _remove_node_from_yaml
 # 均在上方统一定义，此处不再重复定义以避免不一致
 
+
+# 构造 Hy2 obfs JSON（无混淆输出 null）。Gecko 包长默认 512/1200，仅支持 salamander/gecko。
+_hy2_obfs_json() {
+    local type="${1:-}" pw="${2:-}" min="${3:-512}" max="${4:-1200}"
+    [ -n "$min" ] || min=512
+    [ -n "$max" ] || max=1200
+    case "$type" in
+        "") printf 'null'; return 0 ;;
+        salamander)
+            [ -n "$pw" ] || return 1
+            jq -cn --arg pw "$pw" '{type:"salamander",password:$pw}'
+            ;;
+        gecko)
+            [ -n "$pw" ] || return 1
+            [[ "$min" =~ ^[0-9]+$ && "$max" =~ ^[0-9]+$ ]] || return 1
+            [ "$min" -ge 1 ] && [ "$max" -le 65535 ] && [ "$min" -le "$max" ] || return 1
+            jq -cn --arg pw "$pw" --argjson min "$min" --argjson max "$max" \
+                '{type:"gecko",password:$pw,min_packet_size:$min,max_packet_size:$max}'
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+# 生成 Hy2 URI 的 obfs 查询串（以 & 开头或空串）。默认包长不附加扩展参数以保持标准 URI 兼容。
+_hy2_obfs_link_params() {
+    local type="${1:-}" pw="${2:-}" min="${3:-512}" max="${4:-1200}" out=""
+    [ -n "$min" ] || min=512
+    [ -n "$max" ] || max=1200
+    [ -n "$pw" ] || return 0
+    [ -n "$type" ] || type="salamander"
+    case "$type" in
+        salamander) ;;
+        gecko)
+            [[ "$min" =~ ^[0-9]+$ && "$max" =~ ^[0-9]+$ ]] || return 1
+            [ "$min" -ge 1 ] && [ "$max" -le 65535 ] && [ "$min" -le "$max" ] || return 1
+            ;;
+        *) return 1 ;;
+    esac
+    out="&obfs=${type}&obfs-password=$(_url_encode "$pw")"
+    if [ "$type" = "gecko" ] && { [ "$min" != "512" ] || [ "$max" != "1200" ]; }; then
+        out="${out}&minPacketSize=${min}&maxPacketSize=${max}"
+    fi
+    printf '%s' "$out"
+}
+
+# 将 inbound 的 .obfs 对象转换为 Mihomo Clash 的 obfs 字段集合（无混淆输出 {}）。
+_hy2_clash_obfs_json() {
+    printf '%s' "${1:-null}" | jq -c '
+        if . == null or (.type // "") == "" then {}
+        else {obfs: .type, "obfs-password": .password}
+            + (if .type == "gecko" then
+                 {"obfs-min-packet-size": (.min_packet_size // 512), "obfs-max-packet-size": (.max_packet_size // 1200)}
+               else {} end)
+        end'
+}
+
+# 校验 Hy2 bbr_profile 取值（空或 standard 表示核心默认 standard）。
+_hy2_validate_bbr_profile() {
+    case "${1:-}" in ""|standard|conservative|aggressive) return 0 ;; *) return 1 ;; esac
+}
 # 显示节点分享链接（在添加节点后调用）
 # 参数: $1=协议类型, $2=节点名称, $3=服务器IP(用于链接), $4=端口, $5=节点TAG, 其他参数根据协议不同
 _show_node_link() {
@@ -4649,9 +4748,17 @@ _show_node_link() {
             url="trojan://$(_url_encode "$password")@${link_ip}:${port}?security=tls&type=ws&host=${sni}&path=$(_url_encode "$ws_path")&sni=${sni}${insecure_param}#$(_url_encode "$name")"
             ;;
         "hysteria2")
-            # 参数: password, sni, obfs_password(可选), port_hopping(可选), skip_verify(可选)
+            # 参数: password, sni, obfs_password(可选), port_hopping(可选), skip_verify(可选), obfs_type(可选), obfs_min(可选), obfs_max(可选)
             local password="$1" sni="${2:-$DEFAULT_SNI}" obfs_password="$3" port_hopping="$4" skip_verify="${5:-true}"
-            local obfs_param=""; [[ -n "$obfs_password" ]] && obfs_param="&obfs=salamander&obfs-password=$(_url_encode "${obfs_password}")"
+            local obfs_type="${6:-}" obfs_min="${7:-512}" obfs_max="${8:-1200}"
+            local obfs_param=""
+            if [ -n "$obfs_password" ]; then
+                [ -n "$obfs_type" ] || obfs_type="salamander"
+                obfs_param=$(_hy2_obfs_link_params "$obfs_type" "$obfs_password" "$obfs_min" "$obfs_max") || { _error "Hy2 混淆参数无效。"; return 1; }
+                if [ "$obfs_type" = "gecko" ] && { [ "$obfs_min" != "512" ] || [ "$obfs_max" != "1200" ]; }; then
+                    _info "Gecko 使用自定义包长 ${obfs_min}-${obfs_max}：仅支持 Gecko 包长扩展参数的客户端可识别非默认包长。"
+                fi
+            fi
             local hop_param=""; [[ -n "$port_hopping" ]] && hop_param="&mport=${port_hopping}&ports=${port_hopping}"
             # 复用伪装站的公网可信证书时不能带 insecure/pinSHA256，否则客户端反而校验失败。
             local insecure_param="&insecure=1" pin_param=""
@@ -4663,6 +4770,17 @@ _show_node_link() {
                 insecure_param=""
             fi
             url="hysteria2://$(_url_encode "$password")@${link_ip}:${port}?sni=${sni}${insecure_param}${obfs_param}${hop_param}${pin_param}#$(_url_encode "$name")"
+            ;;
+        "naive")
+            # 参数: username, password, sni, skip_verify(可选), network(可选，udp 时用 naive+quic)
+            # Cronet 与 sing-box Naive 出站均拒绝 insecure，分享链接只表达真实可握手参数。
+            local username="$1" password="$2" sni="${3:-$DEFAULT_SNI}" skip_verify="${4:-false}" network="${5:-}"
+            local scheme="naive+https"
+            [ "$network" = "udp" ] && scheme="naive+quic"
+            url="${scheme}://$(_url_encode "$username"):$(_url_encode "$password")@${link_ip}:${port}?sni=$(_url_encode "$sni")#$(_url_encode "$name")"
+            echo ""
+            _info "Naive 节点信息: 用户名: ${username}, 密码: ${password}, SNI: ${sni}, 监听协议: ${network:-tcp+udp}"
+            [ "$skip_verify" = "true" ] && _warn "Naive 客户端不支持跳过证书验证，链接未附带 insecure：自签场景请使用 Clash YAML 内嵌的 ca 或改用公网可信证书。"
             ;;
         "tuic")
             # 参数: uuid, password, sni, skip_verify(可选)
@@ -4734,7 +4852,7 @@ _show_node_link() {
     if [ -n "$url" ]; then
         echo ""
         local clean_url=$(echo "$url" | sed 's/&insecure=1//g' | sed 's/&pcs=[a-fA-F0-9]*//g')
-        if [ "$clean_url" != "$url" ] && [[ "$type" != "anytls" ]] && [[ "$type" != "hysteria2" ]] && [[ "$type" != "tuic" ]] && [[ "$type" != "vless-reality" ]] && [[ "$type" != "any-reality" ]]; then
+        if [ "$clean_url" != "$url" ] && [[ "$type" != "anytls" ]] && [[ "$type" != "hysteria2" ]] && [[ "$type" != "naive" ]] && [[ "$type" != "tuic" ]] && [[ "$type" != "vless-reality" ]] && [[ "$type" != "any-reality" ]]; then
             echo -e "${YELLOW}═══════════════ 🔗 直连分享链接 (含防劫持指纹) ═══════════════${NC}"
             echo -e "${CYAN}${url}${NC}"
             echo -e "${YELLOW}══════════════════════════════════════════════════════════════${NC}"
@@ -5616,6 +5734,7 @@ _add_hysteria2() {
     local obfs_password=""
     local port_hopping=""
     local use_multiport="false"
+    local obfs_type="" obfs_min_size="512" obfs_max_size="1200" obfs_json="null" bbr_profile="" obfs_choice="" bbr_choice=""
 
     if [ "$BATCH_MODE" = "true" ]; then
         port="$BATCH_PORT"
@@ -5626,7 +5745,15 @@ _add_hysteria2() {
         server_name="$BATCH_SNI"
         # 批量模式 double check
         [ -z "$node_ip" ] && node_ip="$server_ip"
-        [ "$BATCH_HY2_OBFS" != "none" ] && obfs_password=$(${SINGBOX_BIN} generate rand --hex 16)
+        case "${BATCH_HY2_OBFS:-none}" in
+            salamander|y|Y) obfs_type="salamander" ;;
+            gecko) obfs_type="gecko" ;;
+            *) obfs_type="" ;;
+        esac
+        obfs_min_size="${BATCH_HY2_OBFS_MIN:-512}"
+        obfs_max_size="${BATCH_HY2_OBFS_MAX:-1200}"
+        bbr_profile="${BATCH_HY2_BBR_PROFILE:-}"
+        [ -n "$obfs_type" ] && obfs_password=$(${SINGBOX_BIN} generate rand --hex 16)
         port_hopping="$BATCH_HY2_HOP"
         if [ -n "$port_hopping" ]; then
             local port_range_start=$(echo $port_hopping | cut -d'-' -f1)
@@ -5676,10 +5803,30 @@ _add_hysteria2() {
         password=$(${SINGBOX_BIN} generate rand --hex 16)
     else
         read -p "请输入密码 (默认随机): " password; password=${password:-$(${SINGBOX_BIN} generate rand --hex 16)}
-        read -p "是否开启 QUIC 流量混淆 (salamander)? (y/N): " h_choice
-        if [[ "$h_choice" == "y" ]]; then
+        echo "QUIC 流量混淆方式:  1) 关闭 (默认)  2) Salamander  3) Gecko (1.14 新增)"
+        read -p "请选择 [1-3] (默认: 1，输入 y 等同于 2): " obfs_choice
+        case "${obfs_choice:-1}" in
+            1|n|N) obfs_type="" ;;
+            2|y|Y) obfs_type="salamander" ;;
+            3) obfs_type="gecko" ;;
+            *) _error "无效的混淆选项。"; return 1 ;;
+        esac
+        if [ -n "$obfs_type" ]; then
             obfs_password=$(${SINGBOX_BIN} generate rand --hex 16)
         fi
+        if [ "$obfs_type" = "gecko" ]; then
+            read -p "请输入 Gecko 最小包大小 (默认: 512): " obfs_min_size
+            obfs_min_size=${obfs_min_size:-512}
+            read -p "请输入 Gecko 最大包大小 (默认: 1200): " obfs_max_size
+            obfs_max_size=${obfs_max_size:-1200}
+        fi
+        read -p "BBR 拥塞配置 [1) standard (默认)  2) conservative  3) aggressive]: " bbr_choice
+        case "${bbr_choice:-1}" in
+            1|standard) bbr_profile="" ;;
+            2|conservative) bbr_profile="conservative" ;;
+            3|aggressive) bbr_profile="aggressive" ;;
+            *) _error "无效的 BBR 配置选项。"; return 1 ;;
+        esac
         read -p "是否开启端口跳跃? (y/N): " hop_choice
         if [[ "$hop_choice" == "y" ]]; then
             read -p "请输入端口范围 (如 20000-30000): " port_range
@@ -5730,8 +5877,13 @@ _add_hysteria2() {
     local up="${up_speed:-100}"
     local down="${down_speed:-100}"
 
-    local inbound_json=$(jq -n --arg t "$tag" --arg p "$port" --arg pw "$password" --arg op "$obfs_password" --arg cert "$cert_path" --arg key "$key_path" \
-        '{"type":"hysteria2","tag":$t,"listen":"::","listen_port":($p|tonumber),"users":[{"password":$pw}],"tls":{"enabled":true,"alpn":["h3"],"certificate_path":$cert,"key_path":$key}} | if $op != "" then .obfs={"type":"salamander","password":$op} else . end')
+    obfs_json=$(_hy2_obfs_json "$obfs_type" "$obfs_password" "$obfs_min_size" "$obfs_max_size") || {
+        _error "混淆参数无效：密码不能为空，Gecko 需满足 1 <= 最小包长 <= 最大包长 <= 65535。"
+        return 1
+    }
+    _hy2_validate_bbr_profile "$bbr_profile" || { _error "BBR 配置无效。"; return 1; }
+    local inbound_json=$(jq -cn --arg t "$tag" --arg p "$port" --arg pw "$password" --arg cert "$cert_path" --arg key "$key_path" --arg bbr "$bbr_profile" --argjson obfs "$obfs_json" \
+        '{"type":"hysteria2","tag":$t,"listen":"::","listen_port":($p|tonumber),"users":[{"password":$pw}],"tls":{"enabled":true,"alpn":["h3"],"certificate_path":$cert,"key_path":$key}} | if $obfs != null then .obfs=$obfs else . end | if $bbr != "" then .bbr_profile=$bbr else . end') || return 1
     _atomic_modify_json "$CONFIG_FILE" ".inbounds += [$inbound_json] | .inbounds |= unique_by(.tag)" || return 1
 
     # [!] 多端口监听模式逻辑：优先使用 nftables，失败则降级到 JSON Inbound (带数量保护)
@@ -5757,8 +5909,7 @@ _add_hysteria2() {
                     if [ "$p" -eq "$port" ]; then continue; fi
                     if _check_port_conflict "$p" "udp" "true"; then ((skipped++)); continue; fi
                     local hop_tag="${tag}-hop-${p}"
-                    batch_array=$(echo "$batch_array" | jq --arg t "$hop_tag" --arg p "$p" --arg pw "$password" --arg cert "$cert_path" --arg key "$key_path" --arg op "$obfs_password" \
-                        '. += [{"type":"hysteria2","tag":$t,"listen":"::","listen_port":($p|tonumber),"users":[{"password":$pw}],"tls":{"enabled":true,"alpn":["h3"],"certificate_path":$cert,"key_path":$key}} | if $op != "" then .obfs={"type":"salamander","password":$op} else . end]')
+                    batch_array=$(jq -cn --argjson arr "$batch_array" --argjson base "$inbound_json" --arg t "$hop_tag" --argjson p "$p" '$arr + [$base + {tag:$t, listen_port:$p}]') || return 1
                 done
                 _atomic_modify_json "$CONFIG_FILE" ".inbounds += $batch_array | .inbounds |= unique_by(.tag)" || return 1
                 local added_count=$(echo "$batch_array" | jq 'length')
@@ -5774,39 +5925,134 @@ _add_hysteria2() {
     fi
     
     # 保存元数据（包含端口跳跃信息）
-    local meta_json=$(jq -n --arg up "$up" --arg down "$down" --arg op "$obfs_password" --arg hop "$port_hopping" --arg hop_mode "$port_hopping_mode" \
-        '{ "up": $up, "down": $down } | if $op != "" then .obfsPassword = $op else . end | if $hop != "" then .portHopping = $hop else . end | if $hop_mode != "" then .portHoppingMode = $hop_mode else . end')
-    _atomic_modify_json "$METADATA_FILE" ". + {\"$tag\": $meta_json}" || return 1
+    # 保存元数据（包含端口跳跃与混淆信息，obfsPassword 保留兼容旧读取方）
+    local meta_json=$(jq -cn --arg up "$up" --arg down "$down" --arg op "$obfs_password" --arg ot "$obfs_type" --arg bbr "$bbr_profile" --arg hop "$port_hopping" --arg hop_mode "$port_hopping_mode" \
+        '{up:$up, down:$down} | if $op != "" then .obfsPassword=$op | .obfsType=(if $ot != "" then $ot else "salamander" end) else . end | if $bbr != "" then .bbrProfile=$bbr else . end | if $hop != "" then .portHopping=$hop else . end | if $hop_mode != "" then .portHoppingMode=$hop_mode else . end') || return 1
+    _atomic_modify_json "$METADATA_FILE" '. + {($tag): $m}' --arg tag "$tag" --argjson m "$meta_json" || return 1
 
     # Clash 配置中的端口（如果有端口跳跃，使用范围格式）
-    local clash_ports="$port"
+    local clash_ports="$port" clash_obfs_json
     if [ -n "$port_hopping" ]; then
         clash_ports="$port_hopping"
     fi
-    
-    local proxy_json=$(jq -n --arg n "$name" --arg s "$yaml_ip" --arg p "$port" --arg ports "$clash_ports" --arg pw "$password" --arg sn "$server_name" --arg up "$up" --arg down "$down" --arg op "$obfs_password" --arg hop "$port_hopping" --arg sv "$skip_verify" \
-        '{
-            "name": $n,
-            "type": "hysteria2",
-            "server": $s,
-            "port": ($p|tonumber),
-            "password": $pw,
-            "sni": $sn,
-            "skip-cert-verify": ($sv == "true"),
-            "alpn": ["h3"],
-            "up": ($up|tonumber),
-            "down": ($down|tonumber)
-        } | if $op != "" then .obfs = "salamander" | .["obfs-password"] = $op else . end | if $hop != "" then .ports = $hop else . end')
+    clash_obfs_json=$(_hy2_clash_obfs_json "$obfs_json") || return 1
+
+    local proxy_json=$(jq -cn --arg n "$name" --arg s "$yaml_ip" --arg p "$port" --arg pw "$password" --arg sn "$server_name" --arg up "$up" --arg down "$down" --arg hop "$port_hopping" --arg sv "$skip_verify" --arg bbr "$bbr_profile" --argjson cobfs "$clash_obfs_json" \
+        '{name:$n, type:"hysteria2", server:$s, port:($p|tonumber), password:$pw, sni:$sn, "skip-cert-verify":($sv == "true"), alpn:["h3"], up:($up|tonumber), down:($down|tonumber)}
+         * $cobfs | if $hop != "" then .ports=$hop else . end | if $bbr != "" then .["bbr-profile"]=$bbr else . end') || return 1
     _add_node_to_yaml "$proxy_json" || { _rollback_main_node_creation "$tag"; return 1; }
-    
+
     _success "Hysteria2 节点 [${name}] 添加成功!"
-    
+
     # 显示端口跳跃信息
     if [ -n "$port_hopping" ]; then
         _info "端口跳跃范围: ${port_hopping}"
     fi
-    
-    _show_node_link "hysteria2" "$name" "$link_ip" "$port" "$tag" "$password" "$server_name" "$obfs_password" "$port_hopping" "$skip_verify" || return 1
+    if [ "$obfs_type" = "gecko" ]; then
+        _warn "Gecko 混淆需客户端同样支持 Gecko 并匹配包长（Clash/Mihomo 请使用较新版本）。"
+    fi
+
+    _show_node_link "hysteria2" "$name" "$link_ip" "$port" "$tag" "$password" "$server_name" "$obfs_password" "$port_hopping" "$skip_verify" "$obfs_type" "$obfs_min_size" "$obfs_max_size" || return 1
+}
+
+_add_naive() {
+    [ -z "$server_ip" ] && server_ip=$(_get_ip)
+    local node_ip="${server_ip}"
+    [[ "${BATCH_MODE:-false}" == "true" && -n "${BATCH_IP:-}" ]] && node_ip="$BATCH_IP"
+    local port="" server_name="$DEFAULT_SNI" username="" password="" custom_name="" name="" camouflage_domain=""
+    local network="tcp+udp" cc="bbr" net_choice="" cc_choice=""
+    local yaml_ip="$node_ip" link_ip="$node_ip"
+    [[ "$link_ip" == *":"* ]] && link_ip="[$node_ip]"
+
+    if [ "${BATCH_MODE:-false}" = "true" ]; then
+        port="${BATCH_PORT:-}"
+        [ -n "$port" ] || { _error "批量创建错误: BATCH_PORT 为空，跳过 Naive 安装。"; return 1; }
+        server_name="${BATCH_SNI:-$DEFAULT_SNI}"
+        network="${BATCH_NAIVE_NETWORK:-tcp+udp}"
+        cc="${BATCH_NAIVE_CC:-bbr}"
+    else
+        node_ip=$(_choose_connect_addr "$server_ip")
+        while true; do
+            _read_or_exit -p "请输入监听端口 (默认同时监听 TCP/HTTP2 与 UDP/HTTP3): " port
+            [[ -z "$port" ]] && _error "端口不能为空" && continue
+            _check_port_conflict "$port" "tcp+udp" && continue
+            break
+        done
+        camouflage_domain=$(_prompt_sni_choice "证书/SNI 域名" "$DEFAULT_SNI") || return 1
+        server_name=${camouflage_domain:-$DEFAULT_SNI}
+    fi
+
+    local tag="naive-in-${port}" cert_path="" key_path="" skip_verify="true" tls_material
+    tls_material=$(_choose_tls_material "$server_name" "$tag") || return 1
+    IFS=$'\t' read -r cert_path key_path skip_verify <<< "$tls_material"
+
+    if [ "${BATCH_MODE:-false}" = "true" ]; then
+        username="user$(${SINGBOX_BIN} generate rand --hex 3)"
+        password=$(${SINGBOX_BIN} generate rand --hex 16)
+        name=$(_node_default_name "Naive" "$port")
+    else
+        read -p "请输入认证用户名 (回车随机生成，不能含冒号或空白): " username
+        username=${username:-user$(${SINGBOX_BIN} generate rand --hex 3)}
+        [[ -n "$username" && "$username" != *:* ]] && [[ ! "$username" =~ [[:space:]] ]] || { _error "用户名不能为空，且不能包含冒号或空白字符。"; return 1; }
+        read -p "请输入认证密码 (回车随机): " password
+        password=${password:-$(${SINGBOX_BIN} generate rand --hex 16)}
+        echo "监听协议方式:  1) HTTP/2 + HTTP/3 双协议 (默认)  2) 仅 HTTP/2 (TCP)  3) 仅 HTTP/3 (UDP)"
+        read -p "请选择 [1-3] (默认: 1): " net_choice
+        case "${net_choice:-1}" in
+            1) network="tcp+udp" ;;
+            2) network="tcp" ;;
+            3) network="udp" ;;
+            *) _error "无效的监听协议选项。"; return 1 ;;
+        esac
+        read -p "QUIC 拥塞控制 [1) bbr (默认)  2) cubic  3) reno]: " cc_choice
+        case "${cc_choice:-1}" in
+            1|bbr) cc="bbr" ;;
+            2|cubic) cc="cubic" ;;
+            3|reno) cc="reno" ;;
+            *) _error "无效的 QUIC 拥塞控制选项。"; return 1 ;;
+        esac
+        local default_name
+        default_name=$(_node_default_name "Naive" "$port")
+        read -p "请输入节点名称 (默认: ${default_name}): " custom_name
+        name=${custom_name:-$default_name}
+    fi
+
+    case "$network" in tcp+udp|tcp|udp) ;; *) _error "无效的监听网络: ${network}"; return 1 ;; esac
+    case "$cc" in bbr|cubic|reno) ;; *) _error "无效的 QUIC 拥塞控制: ${cc}"; return 1 ;; esac
+    [[ -n "$username" && "$username" != *:* ]] && [[ ! "$username" =~ [[:space:]] ]] || { _error "用户名格式无效。"; return 1; }
+    [ -n "$password" ] || { _error "密码不能为空。"; return 1; }
+
+    if [ "$skip_verify" = "true" ]; then
+        _warn "Naive 基于 Chromium 证书校验，sing-box/官方出站不支持跳过证书验证 (insecure)。"
+        _warn "当前证书为自签或未受信任来源：Clash YAML 已内嵌证书 (ca) 供新版 Mihomo 校验，其他客户端可能无法连接，建议使用公网可信证书（复用伪装站证书或 ACME 证书）。"
+    fi
+
+    local inbound_json
+    inbound_json=$(jq -cn --arg t "$tag" --arg p "$port" --arg u "$username" --arg pw "$password" --arg sn "$server_name" --arg cert "$cert_path" --arg key "$key_path" --arg net "$network" --arg cc "$cc" \
+        '{type:"naive", tag:$t, listen:"::", listen_port:($p|tonumber), users:[{username:$u, password:$pw}], tls:{enabled:true, server_name:$sn, certificate_path:$cert, key_path:$key}}
+         | if $net == "tcp+udp" then . else .network=$net end
+         | if $cc != "bbr" then .quic_congestion_control=$cc else . end') || return 1
+    _atomic_modify_json "$CONFIG_FILE" '.inbounds += [$ib] | .inbounds |= unique_by(.tag)' --argjson ib "$inbound_json" || return 1
+
+    local na_proto="https" ca_pem=""
+    [ "$network" = "udp" ] && na_proto="quic"
+    if [ "$skip_verify" = "true" ] && [ -f "$cert_path" ]; then
+        ca_pem=$(cat "$cert_path" 2>/dev/null || true)
+    fi
+
+    # Naive 出站/客户端不支持 skip-cert-verify，自签证书通过 Mihomo 的 ca 字段固定信任根。
+    local proxy_json
+    proxy_json=$(jq -cn --arg n "$name" --arg s "$yaml_ip" --arg p "$port" --arg u "$username" --arg pw "$password" --arg sn "$server_name" --arg proto "$na_proto" --arg ca "$ca_pem" \
+        '{name:$n, type:"naive", server:$s, port:($p|tonumber), username:$u, password:$pw, sni:$sn, protocol:$proto, udp:true, "udp-over-tcp":true}
+         | if $ca != "" then .ca=$ca else . end') || { _rollback_main_node_creation "$tag"; return 1; }
+    _add_node_to_yaml "$proxy_json" || { _rollback_main_node_creation "$tag"; return 1; }
+    _atomic_modify_json "$METADATA_FILE" '. + {($tag): ((.[$tag] // {}) + {serverName:$sn, skipVerify:$sv, network:$net, yaml:true})}' \
+        --arg tag "$tag" --arg sn "$server_name" --arg sv "$skip_verify" --arg net "$network" || { _rollback_main_node_creation "$tag"; return 1; }
+
+    _success "Naive 节点 [${name}] 添加成功!"
+    _info "Clash YAML 中的 Naive 节点需 Mihomo >= v1.19.36 或对应新版客户端支持。"
+
+    _show_node_link "naive" "$name" "$link_ip" "$port" "$tag" "$username" "$password" "$server_name" "$skip_verify" "$network" || return 1
 }
 
 _add_tuic() {
@@ -6287,12 +6533,16 @@ _view_nodes() {
                 ;;
             "hysteria2")
                 local pw=$(echo "$node" | jq -r '.users[0].password')
-                local sn="$tls_sn"
+                local sn=$(printf '%s' "$node" | jq -r '.tls.server_name // empty')
                 [ -z "$sn" ] || [ "$sn" == "null" ] && sn=$(_get_proxy_field "$proxy_name_to_find" ".sni")
-                # [修复] 放弃对混合类型元数据使用 @tsv，避免损坏
-                local op=$(jq -r --arg t "$tag" '.[$t].obfsPassword // empty' "$METADATA_FILE")
+                local obfs_json=$(printf '%s' "$node" | jq -c '.obfs // null')
+                local op=$(printf '%s' "$obfs_json" | jq -r '.password // empty')
+                local ot=$(printf '%s' "$obfs_json" | jq -r '.type // empty')
+                local omin=$(printf '%s' "$obfs_json" | jq -r '.min_packet_size // 512')
+                local omax=$(printf '%s' "$obfs_json" | jq -r '.max_packet_size // 1200')
                 local hop=$(jq -r --arg t "$tag" '.[$t].portHopping // empty' "$METADATA_FILE")
-                local obfs_param=""; [[ -n "$op" && "$op" != "null" ]] && obfs_param="&obfs=salamander&obfs-password=$(_url_encode "${op}")"
+                local obfs_param=""
+                if [ -n "$op" ]; then obfs_param=$(_hy2_obfs_link_params "$ot" "$op" "$omin" "$omax") || return 1; fi
                 # 端口跳跃参数
                 local hop_param=""; [[ -n "$hop" && "$hop" != "null" ]] && hop_param="&mport=${hop}&ports=${hop}"
                 # 复用伪装站的公网可信证书时不能带 insecure，否则客户端反而拒绝连接。
@@ -6300,6 +6550,16 @@ _view_nodes() {
                 local hy2_insecure="&insecure=1"
                 [ "$hy2_skip" = "true" ] || hy2_insecure=""
                 url="hysteria2://$(_url_encode "$pw")@${link_ip}:${port}?sni=${sn}${hy2_insecure}${obfs_param}${hop_param}#$(_url_encode "$display_name")"
+                ;;
+            "naive")
+                local nu np nsn nnet
+                nu=$(printf '%s' "$node" | jq -r '.users[0].username // empty')
+                np=$(printf '%s' "$node" | jq -r '.users[0].password // empty')
+                nsn=$(printf '%s' "$node" | jq -r '.tls.server_name // empty')
+                nnet=$(printf '%s' "$node" | jq -r '(.network // "") | if . == "udp" or . == ["udp"] then "udp" else "tcp+udp" end')
+                local na_scheme="naive+https"
+                [ "$nnet" = "udp" ] && na_scheme="naive+quic"
+                url="${na_scheme}://$(_url_encode "$nu"):$(_url_encode "$np")@${link_ip}:${port}?sni=$(_url_encode "$nsn")#$(_url_encode "$display_name")"
                 ;;
             "tuic")
                 local -a _tuic_fields
@@ -6395,7 +6655,7 @@ _batch_sni_plan() {
         case "$variant" in
             vless-reality|any-reality) sni_target="reality" ;;
             shadowsocks-shadowtls) sni_target="shadowtls" ;;
-            vless-ws-tls|vless-grpc-tls|trojan-ws-tls|anytls|hysteria2|tuic) sni_target="tls" ;;
+            vless-ws-tls|vless-grpc-tls|trojan-ws-tls|anytls|hysteria2|tuic|naive) sni_target="tls" ;;
             *) sni_target="none" ;;
         esac
         cert_mode="none"
@@ -7752,14 +8012,15 @@ _camouflage_mutate_tls_nodes() {
                     else . end)
             ' --arg prefix "${tag}-hop-" --arg sni "$domain" --arg cert "$cert" --arg key "$key" || return 1
         fi
-        # 换成公网可信证书后客户端无需再跳过验证。
-        if [ -n "${names[$i]}" ]; then
+        # 换成公网可信证书后客户端无需再跳过验证（Naive 不写 skip-cert-verify，改由 refresh 移除 ca）。
+        if [ "${types[$i]}" != "naive" ] && [ -n "${names[$i]}" ]; then
             export OLD_NAME="${names[$i]}" NODE_SKIP_VERIFY="false"
             _atomic_modify_yaml "$CLASH_YAML_FILE" '(.proxies[] | select(.name == env(OLD_NAME)))."skip-cert-verify" = (env(NODE_SKIP_VERIFY) == "true")' || return 1
         fi
     done
 
     for i in "${!tags[@]}"; do
+        _atomic_modify_json "$METADATA_FILE" '.[$t].skipVerify = false' --arg t "${tags[$i]}" || return 1
         _refresh_modified_node_artifacts "${tags[$i]}" "${names[$i]}" || return 1
     done
     return 0
@@ -8646,6 +8907,7 @@ _detect_main_node_variant() {
         elif .type == "anytls" and (.tls.reality.enabled // false) then "any-reality"
         elif .type == "anytls" then "anytls"
         elif .type == "hysteria2" then "hysteria2"
+        elif .type == "naive" then "naive"
         elif .type == "tuic" then "tuic"
         elif .type == "shadowtls" then "shadowsocks-shadowtls"
         elif .type == "shadowsocks" then "shadowsocks"
@@ -8831,26 +9093,59 @@ _refresh_modified_node_artifacts() {
             password=$(printf '%s' "$node" | jq -r '.users[0].password')
             sni=$(printf '%s' "$node" | jq -r '.tls.server_name // empty')
             [ -n "$sni" ] || sni=$(_get_proxy_field "$name" '.sni // ""')
-            obfs_password=$(printf '%s' "$node" | jq -r '.obfs.password // empty')
+            local hy2_obfs_obj clash_obfs_json obfs_type obfs_min obfs_max bbr_profile
+            hy2_obfs_obj=$(printf '%s' "$node" | jq -c '.obfs // null')
+            clash_obfs_json=$(_hy2_clash_obfs_json "$hy2_obfs_obj") || return 1
+            obfs_password=$(printf '%s' "$hy2_obfs_obj" | jq -r '.password // empty')
+            obfs_type=$(printf '%s' "$hy2_obfs_obj" | jq -r '.type // empty')
+            obfs_min=$(printf '%s' "$hy2_obfs_obj" | jq -r '.min_packet_size // 512')
+            obfs_max=$(printf '%s' "$hy2_obfs_obj" | jq -r '.max_packet_size // 1200')
+            bbr_profile=$(printf '%s' "$node" | jq -r '.bbr_profile // empty')
             hop=$(jq -r --arg tag "$tag" '.[$tag].portHopping // empty' "$METADATA_FILE")
             up=$(jq -r --arg tag "$tag" '.[$tag].up // "100"' "$METADATA_FILE")
             down=$(jq -r --arg tag "$tag" '.[$tag].down // "100"' "$METADATA_FILE")
             cert_path=$(printf '%s' "$node" | jq -r '.tls.certificate_path // empty')
             key_path=$(printf '%s' "$node" | jq -r '.tls.key_path // empty')
             skip_verify=$(_node_skip_verify "$proxy_name" "$node")
-            export NODE_PASSWORD="$password" NODE_SNI="$sni" NODE_OBFS="$obfs_password" NODE_HOP="$hop" NODE_UP="$up" NODE_DOWN="$down" NODE_SKIP_VERIFY="$skip_verify"
-            _atomic_modify_yaml "$CLASH_YAML_FILE" '(.proxies[] | select(.name == env(NEW_NAME))) |= (.password = env(NODE_PASSWORD) | .sni = env(NODE_SNI) | .up = (env(NODE_UP) | tonumber) | .down = (env(NODE_DOWN) | tonumber) | ."skip-cert-verify" = (env(NODE_SKIP_VERIFY) == "true"))' || return 1
-            if [ -n "$obfs_password" ]; then
-                _atomic_modify_yaml "$CLASH_YAML_FILE" '(.proxies[] | select(.name == env(NEW_NAME))) |= (.obfs = "salamander" | ."obfs-password" = env(NODE_OBFS))' || return 1
-            else
-                _atomic_modify_yaml "$CLASH_YAML_FILE" 'del(.proxies[] | select(.name == env(NEW_NAME)) | .obfs, .proxies[] | select(.name == env(NEW_NAME)) | ."obfs-password")' || return 1
+            export NODE_PASSWORD="$password" NODE_SNI="$sni" NODE_HOP="$hop" NODE_UP="$up" NODE_DOWN="$down" NODE_SKIP_VERIFY="$skip_verify" NODE_COBFS_JSON="$clash_obfs_json" NODE_BBR="$bbr_profile"
+            _atomic_modify_yaml "$CLASH_YAML_FILE" '
+                (.proxies[] | select(.name == env(NEW_NAME))) |= (
+                    .password = env(NODE_PASSWORD) | .sni = env(NODE_SNI) | .up = (env(NODE_UP) | tonumber) | .down = (env(NODE_DOWN) | tonumber) | ."skip-cert-verify" = (env(NODE_SKIP_VERIFY) == "true")
+                    | del(.obfs, ."obfs-password", ."obfs-min-packet-size", ."obfs-max-packet-size", ."bbr-profile", .ports)
+                    | . * env(NODE_COBFS_JSON)
+                    | if strenv(NODE_BBR) != "" then ."bbr-profile" = strenv(NODE_BBR) else . end
+                    | if strenv(NODE_HOP) != "" then .ports = strenv(NODE_HOP) else . end
+                )
+            ' || return 1
+            _show_node_link "$variant" "$name" "$client_server" "$port" "$tag" "$password" "$sni" "$obfs_password" "$hop" "$skip_verify" "$obfs_type" "$obfs_min" "$obfs_max" || return 1
+            ;;
+        naive)
+            username=$(printf '%s' "$node" | jq -r '.users[0].username // empty')
+            password=$(printf '%s' "$node" | jq -r '.users[0].password // empty')
+            sni=$(printf '%s' "$node" | jq -r '.tls.server_name // empty')
+            [ -n "$sni" ] || sni=$(_get_proxy_field "$name" '.sni // ""')
+            cert_path=$(printf '%s' "$node" | jq -r '.tls.certificate_path // empty')
+            key_path=$(printf '%s' "$node" | jq -r '.tls.key_path // empty')
+            skip_verify=$(jq -r --arg tag "$tag" '.[$tag].skipVerify // false' "$METADATA_FILE")
+            [ "$skip_verify" = "true" ] || skip_verify="false"
+            local na_net na_proto na_ca_pem=""
+            na_net=$(printf '%s' "$node" | jq -r '.network // ""')
+            na_proto="https"
+            [ "$na_net" = "udp" ] && na_proto="quic"
+            if [ "$skip_verify" = "true" ] && [ -f "$cert_path" ]; then
+                na_ca_pem=$(cat "$cert_path" 2>/dev/null || true)
             fi
-            if [ -n "$hop" ]; then
-                _atomic_modify_yaml "$CLASH_YAML_FILE" '(.proxies[] | select(.name == env(NEW_NAME))).ports = env(NODE_HOP)' || return 1
-            else
-                _atomic_modify_yaml "$CLASH_YAML_FILE" 'del(.proxies[] | select(.name == env(NEW_NAME)) | .ports)' || return 1
+            if [ "$yaml_enabled" = "true" ]; then
+                export NODE_USERNAME="$username" NODE_PASSWORD="$password" NODE_SNI="$sni" NODE_NA_PROTO="$na_proto" NODE_CA_PEM="$na_ca_pem"
+                _atomic_modify_yaml "$CLASH_YAML_FILE" '
+                    (.proxies[] | select(.name == env(NEW_NAME))) |= (
+                        .type = "naive" | .username = strenv(NODE_USERNAME) | .password = strenv(NODE_PASSWORD) | .sni = strenv(NODE_SNI) | .protocol = strenv(NODE_NA_PROTO)
+                        | del(.ca, ."skip-cert-verify")
+                        | if strenv(NODE_CA_PEM) != "" then .ca = strenv(NODE_CA_PEM) else . end
+                    )
+                ' || return 1
             fi
-            _show_node_link "$variant" "$name" "$client_server" "$port" "$tag" "$password" "$sni" "$obfs_password" "$hop" "$skip_verify" || return 1
+            _show_node_link "$variant" "$name" "$client_server" "$port" "$tag" "$username" "$password" "$sni" "$skip_verify" "$na_net" || return 1
             ;;
         tuic)
             uuid=$(printf '%s' "$node" | jq -r '.users[0].uuid')
@@ -9015,6 +9310,10 @@ _modify_port() (
     local listen_proto="tcp"
     [[ "$type_to_modify" == "hysteria2" || "$type_to_modify" == "tuic" ]] && listen_proto="udp"
     [ "$type_to_modify" = "shadowsocks" ] && listen_proto="tcp+udp"
+    if [ "$type_to_modify" = "naive" ]; then
+        listen_proto=$(jq -r --arg t "$tag_to_modify" '.inbounds[]? | select(.tag == $t) | .network // "tcp+udp"' "$CONFIG_FILE" 2>/dev/null | head -n 1)
+        case "$listen_proto" in tcp|udp|tcp+udp) ;; *) listen_proto="tcp+udp" ;; esac
+    fi
     if _check_port_conflict "$new_port" "$listen_proto" "false" "$tag_to_modify"; then return; fi
 
     if [[ "$type_to_modify" == "hysteria2" || "$type_to_modify" == "tuic" ]]; then
@@ -9190,7 +9489,7 @@ _modify_port() (
     fi
 
     if [ "$proposed_new_tag" != "$tag_to_modify" ] \
-        && [[ "$type_to_modify" == "hysteria2" || "$type_to_modify" == "tuic" || "$type_to_modify" == "anytls" ]]; then
+        && [[ "$type_to_modify" == "hysteria2" || "$type_to_modify" == "tuic" || "$type_to_modify" == "anytls" || "$type_to_modify" == "naive" ]]; then
         local proposed_old_cert="${SINGBOX_DIR}/${tag_to_modify}.pem"
         local proposed_old_key="${SINGBOX_DIR}/${tag_to_modify}.key"
         local proposed_new_cert="${SINGBOX_DIR}/${proposed_new_tag}.pem"
@@ -9303,8 +9602,8 @@ _modify_port() (
     # 4. 通用 tag 重命名（所有含端口的 tag 都可能需要更新）
     local new_tag=$(echo "$tag_to_modify" | sed "s/${old_port}/${new_port}/g")
     if [ "$new_tag" != "$tag_to_modify" ]; then
-        # 4a. 处理证书文件重命名（仅 Hysteria2, TUIC, AnyTLS 有独立证书）
-        if [ "$type_to_modify" == "hysteria2" ] || [ "$type_to_modify" == "tuic" ] || [ "$type_to_modify" == "anytls" ]; then
+        # 4a. 处理证书文件重命名（Hysteria2, TUIC, AnyTLS, Naive 自签时按 tag 存证书）
+        if [ "$type_to_modify" == "hysteria2" ] || [ "$type_to_modify" == "tuic" ] || [ "$type_to_modify" == "anytls" ] || [ "$type_to_modify" == "naive" ]; then
             local old_cert="${SINGBOX_DIR}/${tag_to_modify}.pem"
             local old_key="${SINGBOX_DIR}/${tag_to_modify}.key"
             local new_cert="${SINGBOX_DIR}/${new_tag}.pem"
@@ -9415,10 +9714,7 @@ _modify_port() (
                 _atomic_modify_json "$CONFIG_FILE" ".inbounds |= map(select(.tag | startswith(\"${new_tag}-hop-\") | not))" || return
             fi
             if [ -n "$final_hop_info" ]; then
-                local cert_path="${SINGBOX_DIR}/${final_tag}.pem"
-                local key_path="${SINGBOX_DIR}/${final_tag}.key"
-                local hy2_password=$(jq -r --arg t "$final_tag" '.inbounds[] | select(.tag == $t) | .users[0].password // ""' "$CONFIG_FILE")
-                local hy2_obfs_password=$(jq -r --arg t "$final_tag" '.inbounds[] | select(.tag == $t) | .obfs.password // ""' "$CONFIG_FILE")
+                local main_hy2_inbound=$(jq -c --arg t "$final_tag" '.inbounds[] | select(.tag == $t)' "$CONFIG_FILE")
                 local batch_array="[]"
                 local skipped=0
                 local p
@@ -9430,7 +9726,7 @@ _modify_port() (
                     # 自己的跳跃范围误判为冲突，导致所有原生子入站被跳过。
                     if _check_port_conflict "$p" "udp" "true" "$final_tag" "$skip_live"; then ((skipped++)); continue; fi
                     local hop_tag="${final_tag}-hop-${p}"
-                    batch_array=$(echo "$batch_array" | jq --arg t "$hop_tag" --arg p "$p" --arg pw "$hy2_password" --arg cert "$cert_path" --arg key "$key_path" --arg op "$hy2_obfs_password" '. += [{"type":"hysteria2","tag":$t,"listen":"::","listen_port":($p|tonumber),"users":[{"password":$pw}],"tls":{"enabled":true,"alpn":["h3"],"certificate_path":$cert,"key_path":$key}} | if $op != "" then .obfs={"type":"salamander","password":$op} else . end]')
+                    batch_array=$(jq -cn --argjson arr "$batch_array" --argjson base "$main_hy2_inbound" --arg t "$hop_tag" --argjson p "$p" '$arr + [$base + {tag:$t, listen_port:$p}]') || return
                 done
                 if [ "$(echo "$batch_array" | jq 'length')" -gt 0 ]; then
                     _atomic_modify_json "$CONFIG_FILE" ".inbounds += $batch_array" || return
@@ -9554,6 +9850,10 @@ _modify_node_apply() (
                         | (.inbounds[] | select(.tag == $inner) | .password) = $inner_password
                     ' --arg tag "$tag" --arg inner "$inner_tag" --arg outer "$arg1" --arg inner_password "$arg2" || return 1
                     ;;
+                naive)
+                    [[ -n "$arg1" && "$arg1" != *:* ]] && [[ ! "$arg1" =~ [[:space:]] ]] || { _error "用户名不能为空，且不能包含冒号或空白。"; return 1; }
+                    [ -n "$arg2" ] || { _error "密码不能为空。"; return 1; }
+                    _atomic_modify_json "$CONFIG_FILE" '(.inbounds[] | select(.tag == $tag) | .users[0]) |= (.username = $username | .password = $password)' --arg tag "$tag" --arg username "$arg1" --arg password "$arg2" || return 1 ;;
                 socks)
                     _atomic_modify_json "$CONFIG_FILE" '(.inbounds[] | select(.tag == $tag) | .users[0]) |= (.username = $username | .password = $password)' --arg tag "$tag" --arg username "$arg1" --arg password "$arg2" || return 1 ;;
             esac
@@ -9578,7 +9878,7 @@ _modify_node_apply() (
                 shadowsocks-shadowtls)
                     _atomic_modify_json "$CONFIG_FILE" '(.inbounds[] | select(.tag == $tag) | .handshake.server) = $sni' --arg tag "$tag" --arg sni "$arg1" || return 1
                     ;;
-                vless-ws-tls|vless-grpc-tls|trojan-ws-tls|anytls|hysteria2|tuic)
+                vless-ws-tls|vless-grpc-tls|trojan-ws-tls|anytls|hysteria2|tuic|naive)
                     local cert_path key_path skip_verify
                     if [ "$arg2" = "self_signed" ]; then
                         cert_path="${SINGBOX_DIR}/${tag}.pem"
@@ -9595,7 +9895,10 @@ _modify_node_apply() (
                         (.inbounds[] | select(.tag == $tag) | .tls) |=
                             (.server_name = $sni | .certificate_path = $cert | .key_path = $key)
                     ' --arg tag "$tag" --arg sni "$arg1" --arg cert "$cert_path" --arg key "$key_path" || return 1
-                    if [ -n "$old_proxy_name" ]; then
+                    if [ "$variant" = "naive" ]; then
+                        _atomic_modify_json "$METADATA_FILE" '.[$tag].skipVerify = $sv' --arg tag "$tag" --arg sv "$skip_verify" || return 1
+                        [ "$skip_verify" = "true" ] && _warn "Naive 不支持客户端跳过证书链验证，已将该证书内嵌到 Clash YAML 的 ca 字段。"
+                    elif [ -n "$old_proxy_name" ]; then
                         export OLD_NAME="$old_proxy_name" NODE_SKIP_VERIFY="$skip_verify"
                         _atomic_modify_yaml "$CLASH_YAML_FILE" '(.proxies[] | select(.name == env(OLD_NAME)))."skip-cert-verify" = (env(NODE_SKIP_VERIFY) == "true")' || return 1
                     fi
@@ -9630,13 +9933,21 @@ _modify_node_apply() (
             ;;
         hy2_obfs)
             [ "$variant" = "hysteria2" ] || return 1
-            if [ -n "$arg1" ]; then
-                _atomic_modify_json "$CONFIG_FILE" '(.inbounds[] | select(.tag == $tag) | .obfs) = {type:"salamander",password:$password}' --arg tag "$tag" --arg password "$arg1" || return 1
-                _atomic_modify_json "$METADATA_FILE" '.[$tag].obfsPassword = $password' --arg tag "$tag" --arg password "$arg1" || return 1
-            else
-                _atomic_modify_json "$CONFIG_FILE" '(.inbounds[] | select(.tag == $tag)) |= del(.obfs)' --arg tag "$tag" || return 1
-                _atomic_modify_json "$METADATA_FILE" 'del(.[$tag].obfsPassword)' --arg tag "$tag" || return 1
-            fi
+            local new_obfs_json obfs_kind="$arg2" obfs_pw="$arg1"
+            [ -n "$obfs_pw" ] || obfs_kind=""
+            new_obfs_json=$(_hy2_obfs_json "$obfs_kind" "$obfs_pw" "${arg3:-512}" "${arg4:-1200}") || {
+                _error "混淆参数无效：类型需为 salamander/gecko，且 Gecko 满足 1 <= 最小包长 <= 最大包长 <= 65535。"
+                return 1
+            }
+            _atomic_modify_json "$CONFIG_FILE" '(.inbounds[] | select(.tag == $tag)) |= (if $obfs != null then .obfs = $obfs else del(.obfs) end)' --arg tag "$tag" --argjson obfs "$new_obfs_json" || return 1
+            _atomic_modify_json "$METADATA_FILE" '
+                if $obfs != null then
+                    .[$tag].obfsPassword = ($obfs.password // "")
+                    | .[$tag].obfsType = $obfs.type
+                else
+                    .[$tag] |= del(.obfsPassword, .obfsType)
+                end
+            ' --arg tag "$tag" --argjson obfs "$new_obfs_json" || return 1
             restart_needed=1
             ;;
         hy2_bandwidth)
@@ -9668,17 +9979,13 @@ _modify_node_apply() (
                 else
                     _nft_delete_rules_by_comment "singboxlite-hy2-hop-${tag}" >/dev/null 2>&1 || true
                     [ "$count" -le 1000 ] || { _error "当前环境不能使用 nftables，原生跳跃最多允许 1000 个端口。"; return 1; }
-                    local main_node password obfs_password cert_path key_path batch_array="[]" p hop_tag
+                    local main_node batch_array="[]" p hop_tag
                     main_node=$(jq -c --arg tag "$tag" '.inbounds[] | select(.tag == $tag)' "$CONFIG_FILE")
-                    password=$(printf '%s' "$main_node" | jq -r '.users[0].password')
-                    obfs_password=$(printf '%s' "$main_node" | jq -r '.obfs.password // empty')
-                    cert_path=$(printf '%s' "$main_node" | jq -r '.tls.certificate_path')
-                    key_path=$(printf '%s' "$main_node" | jq -r '.tls.key_path')
                     for ((p=start; p<=end; p++)); do
                         [ "$p" -eq "$port" ] && continue
                         _check_port_conflict "$p" "udp" "true" "$tag" && continue
                         hop_tag="${tag}-hop-${p}"
-                        batch_array=$(printf '%s' "$batch_array" | jq --arg t "$hop_tag" --argjson p "$p" --arg pw "$password" --arg cert "$cert_path" --arg key "$key_path" --arg op "$obfs_password" '. += [{type:"hysteria2",tag:$t,listen:"::",listen_port:$p,users:[{password:$pw}],tls:{enabled:true,alpn:["h3"],certificate_path:$cert,key_path:$key}} | if $op != "" then .obfs={type:"salamander",password:$op} else . end]') || return 1
+                        batch_array=$(jq -cn --argjson arr "$batch_array" --argjson base "$main_node" --arg t "$hop_tag" --argjson p "$p" '$arr + [$base + {tag:$t, listen_port:$p}]') || return 1
                     done
                     _atomic_modify_json "$CONFIG_FILE" '.inbounds += $nodes' --argjson nodes "$batch_array" || return 1
                     new_mode="native"
@@ -9690,27 +9997,59 @@ _modify_node_apply() (
             fi
             restart_needed=1
             ;;
+        hy2_bbr)
+            [ "$variant" = "hysteria2" ] || return 1
+            _hy2_validate_bbr_profile "$arg1" || { _error "无效的 BBR 配置。"; return 1; }
+            local bbr_val="$arg1"
+            [ "$bbr_val" = "standard" ] && bbr_val=""
+            _atomic_modify_json "$CONFIG_FILE" '(.inbounds[] | select(.tag == $tag)) |= (if $bbr != "" then .bbr_profile = $bbr else del(.bbr_profile) end)' --arg tag "$tag" --arg bbr "$bbr_val" || return 1
+            if [ -n "$bbr_val" ]; then
+                _atomic_modify_json "$METADATA_FILE" '.[$tag].bbrProfile = $bbr' --arg tag "$tag" --arg bbr "$bbr_val" || return 1
+            else
+                _atomic_modify_json "$METADATA_FILE" 'del(.[$tag].bbrProfile)' --arg tag "$tag" || return 1
+            fi
+            restart_needed=1
+            ;;
+        naive_network_cc)
+            [ "$variant" = "naive" ] || return 1
+            case "$arg1" in ""|tcp|udp) ;; *) _error "无效的监听网络。"; return 1 ;; esac
+            case "$arg2" in ""|bbr|cubic|reno) ;; *) _error "无效的 QUIC 拥塞控制。"; return 1 ;; esac
+            local new_net_proto="$arg1"
+            [ -n "$new_net_proto" ] || new_net_proto="tcp+udp"
+            if _check_port_conflict "$port" "$new_net_proto" "false" "$tag"; then
+                _error "切换监听协议后端口冲突，已取消。"
+                return 1
+            fi
+            _atomic_modify_json "$CONFIG_FILE" '
+                (.inbounds[] | select(.tag == $tag)) |=
+                    ((if $net != "" then .network = $net else del(.network) end)
+                     | (if $cc != "" and $cc != "bbr" then .quic_congestion_control = $cc else del(.quic_congestion_control) end))
+            ' --arg tag "$tag" --arg net "$arg1" --arg cc "$arg2" || return 1
+            _atomic_modify_json "$METADATA_FILE" '.[$tag].network = $net' --arg tag "$tag" --arg net "$new_net_proto" || return 1
+            restart_needed=1
+            ;;
         *) _error "未知节点修改动作。"; return 1 ;;
     esac
 
     # HY2 原生跳跃的所有子入站必须跟随主节点的密码、混淆和证书变化。
     if [ "$variant" = "hysteria2" ]; then
-        local main_after hy2_password hy2_obfs cert_after key_after sni_after
+        local main_after hy2_obfs_json bbr_after cert_after key_after sni_after
         main_after=$(jq -c --arg tag "$tag" '.inbounds[] | select(.tag == $tag)' "$CONFIG_FILE") || return 1
-        hy2_password=$(printf '%s' "$main_after" | jq -r '.users[0].password')
-        hy2_obfs=$(printf '%s' "$main_after" | jq -r '.obfs.password // empty')
+        hy2_obfs_json=$(printf '%s' "$main_after" | jq -c '.obfs // null')
+        bbr_after=$(printf '%s' "$main_after" | jq -r '.bbr_profile // empty')
         cert_after=$(printf '%s' "$main_after" | jq -r '.tls.certificate_path')
         key_after=$(printf '%s' "$main_after" | jq -r '.tls.key_path')
         sni_after=$(printf '%s' "$main_after" | jq -r '.tls.server_name // empty')
         _atomic_modify_json "$CONFIG_FILE" '
             .inbounds |= map(
                 if ((.tag // "") | startswith($prefix)) then
-                    .users = [{password:$password}]
+                    .users = [{"password": $pw}]
                     | .tls.certificate_path = $cert | .tls.key_path = $key
                     | if $sni != "" then .tls.server_name = $sni else . end
-                    | if $obfs != "" then .obfs = {type:"salamander",password:$obfs} else del(.obfs) end
+                    | (if $obfs != null then .obfs = $obfs else del(.obfs) end)
+                    | (if $bbr != "" then .bbr_profile = $bbr else del(.bbr_profile) end)
                 else . end)
-        ' --arg prefix "${tag}-hop-" --arg password "$hy2_password" --arg obfs "$hy2_obfs" --arg cert "$cert_after" --arg key "$key_after" --arg sni "$sni_after" || return 1
+        ' --arg prefix "${tag}-hop-" --arg pw "$hy2_password" --argjson obfs "$hy2_obfs_json" --arg bbr "$bbr_after" --arg cert "$cert_after" --arg key "$key_after" --arg sni "$sni_after" || return 1
     fi
 
     _refresh_modified_node_artifacts "$tag" "$old_proxy_name" || return 1
@@ -9777,18 +10116,19 @@ _modify_node() {
     case "$variant" in
         tuic) echo "  4) 修改 UUID 和密码" ;;
         shadowsocks-shadowtls) echo "  4) 修改 ShadowTLS 与内部 SS 密码" ;;
-        socks) echo "  4) 修改用户名和密码" ;;
+        socks|naive) echo "  4) 修改用户名和密码" ;;
         *) echo "  4) 修改认证信息" ;;
     esac
     case "$variant" in
         vless-reality|any-reality|shadowsocks-shadowtls) echo "  5) 修改伪装域名/SNI" ;;
-        vless-ws-tls|vless-grpc-tls|trojan-ws-tls|anytls|hysteria2|tuic) echo "  5) 修改 SNI 与证书" ;;
+        vless-ws-tls|vless-grpc-tls|trojan-ws-tls|anytls|hysteria2|tuic|naive) echo "  5) 修改 SNI 与证书" ;;
     esac
     case "$variant" in
         vless-reality|any-reality) echo "  6) 重新生成 Reality 密钥和 Short ID" ;;
         vless-ws-tls|trojan-ws-tls) echo "  6) 修改 WebSocket 路径" ;;
         vless-grpc-tls) echo "  6) 修改 gRPC serviceName" ;;
-        hysteria2) echo "  6) 修改 Salamander 混淆"; echo "  7) 修改端口跳跃"; echo "  8) 修改客户端带宽参数" ;;
+        hysteria2) echo "  6) 修改 QUIC 混淆 (Salamander / Gecko)"; echo "  7) 修改端口跳跃"; echo "  8) 修改客户端带宽参数"; echo "  9) 修改 BBR 拥塞配置" ;;
+        naive) echo "  6) 修改监听协议与 QUIC 拥塞控制" ;;
     esac
     echo "  0) 返回"
     read -r -p "请选择修改项: " choice
@@ -9835,6 +10175,12 @@ _modify_node() {
                     read -r -s -p "请输入新 ShadowTLS 密码 (回车随机生成): " value; echo ""; value=${value:-$(${SINGBOX_BIN} generate rand --hex 16)}
                     read -r -s -p "请输入新内部 SS 密钥 (回车随机生成): " value2; echo ""; value2=${value2:-$(${SINGBOX_BIN} generate rand --base64 32)}
                     ;;
+                naive)
+                    current=$(printf '%s' "$expected_node" | jq -r '.users[0].username // empty')
+                    read -r -p "请输入新用户名 (当前: ${current}，回车保留): " value; value=${value:-$current}
+                    [[ -n "$value" && "$value" != *:* ]] && [[ ! "$value" =~ [[:space:]] ]] || { _error "用户名不能为空，且不能包含冒号或空白。"; return 1; }
+                    read -r -s -p "请输入新密码 (回车随机生成): " value2; echo ""; value2=${value2:-$(${SINGBOX_BIN} generate rand --hex 16)}
+                    ;;
                 socks)
                     read -r -p "请输入新用户名 (回车随机生成): " value; value=${value:-$(${SINGBOX_BIN} generate rand --hex 8)}
                     read -r -s -p "请输入新密码 (回车随机生成): " value2; echo ""; value2=${value2:-$(${SINGBOX_BIN} generate rand --hex 16)}
@@ -9858,7 +10204,7 @@ _modify_node() {
                     [[ "$value" =~ ^[A-Za-z0-9._-]+$ ]] || { _error "伪装域名格式无效。"; return 1; }
                     _confirm_node_change "$tag" "$expected_node" "$expected_metadata" "$proxy_name" identity "$value"
                     ;;
-                vless-ws-tls|vless-grpc-tls|trojan-ws-tls|anytls|hysteria2|tuic)
+                vless-ws-tls|vless-grpc-tls|trojan-ws-tls|anytls|hysteria2|tuic|naive)
                     current=$(printf '%s' "$expected_node" | jq -r '.tls.server_name // empty')
                     [ -n "$current" ] || current=$(_get_proxy_field "$proxy_name" '.sni // .servername // ""')
                     value=$(_prompt_sni_choice "新 SNI/证书域名" "$current") || return 1
@@ -9881,7 +10227,7 @@ _modify_node() {
                         read -r -p "请输入证书完整路径: " cert_path
                         read -r -p "请输入私钥完整路径: " key_path
                         _validate_tls_key_pair "$cert_path" "$key_path" || return 1
-                        read -r -p "客户端是否跳过证书链验证？[y/N]: " confirm
+                        if [ "$variant" = "naive" ]; then read -r -p "该证书是否为自签/需内嵌为 CA 信任的证书？[y/N]: " confirm; else read -r -p "客户端是否跳过证书链验证？[y/N]: " confirm; fi
                         skip_verify=false; [[ "$confirm" =~ ^[Yy]$ ]] && skip_verify=true
                         _confirm_node_change "$tag" "$expected_node" "$expected_metadata" "$proxy_name" identity "$value" custom "$cert_path" "$key_path" "$skip_verify"
                     elif [ "$cert_choice" = "3" ] && [ -n "$shared_cert" ]; then
@@ -9913,10 +10259,49 @@ _modify_node() {
                     _confirm_node_change "$tag" "$expected_node" "$expected_metadata" "$proxy_name" transport "$value"
                     ;;
                 hysteria2)
-                    echo "  1) 开启/重新生成 Salamander 密码"; echo "  2) 关闭混淆"
-                    read -r -p "请选择 [1-2]: " value2
-                    if [ "$value2" = "1" ]; then read -r -s -p "请输入混淆密码 (回车随机): " value; echo ""; value=${value:-$(${SINGBOX_BIN} generate rand --hex 16)}; elif [ "$value2" = "2" ]; then value=""; else _error "无效选择。"; return 1; fi
-                    _confirm_node_change "$tag" "$expected_node" "$expected_metadata" "$proxy_name" hy2_obfs "$value"
+                    echo "  1) 开启/修改 Salamander 混淆"; echo "  2) 开启/修改 Gecko 混淆 (1.14)"; echo "  3) 关闭混淆"
+                    read -r -p "请选择 [1-3]: " value2
+                    case "$value2" in
+                        1)
+                            read -r -s -p "请输入混淆密码 (回车随机): " value; echo ""
+                            value=${value:-$(${SINGBOX_BIN} generate rand --hex 16)}
+                            _confirm_node_change "$tag" "$expected_node" "$expected_metadata" "$proxy_name" hy2_obfs "$value" "salamander"
+                            ;;
+                        2)
+                            current=$(printf '%s' "$expected_node" | jq -r '.obfs.password // empty')
+                            read -r -s -p "请输入 Gecko 混淆密码 (回车保留原密码或随机): " value; echo ""
+                            value=${value:-${current:-$(${SINGBOX_BIN} generate rand --hex 16)}}
+                            local cur_min cur_max min_sz max_sz
+                            cur_min=$(printf '%s' "$expected_node" | jq -r '.obfs.min_packet_size // 512')
+                            cur_max=$(printf '%s' "$expected_node" | jq -r '.obfs.max_packet_size // 1200')
+                            read -r -p "请输入 Gecko 最小包大小 (默认: ${cur_min}): " min_sz; min_sz=${min_sz:-$cur_min}
+                            read -r -p "请输入 Gecko 最大包大小 (默认: ${cur_max}): " max_sz; max_sz=${max_sz:-$cur_max}
+                            _confirm_node_change "$tag" "$expected_node" "$expected_metadata" "$proxy_name" hy2_obfs "$value" "gecko" "$min_sz" "$max_sz"
+                            ;;
+                        3) _confirm_node_change "$tag" "$expected_node" "$expected_metadata" "$proxy_name" hy2_obfs "" ;;
+                        *) _error "无效选择。"; return 1 ;;
+                    esac
+                    ;;
+                naive)
+                    current=$(printf '%s' "$expected_node" | jq -r '.network // "tcp+udp"')
+                    echo "监听协议方式 (当前: ${current}):  1) HTTP/2 + HTTP/3 双协议  2) 仅 HTTP/2 (TCP)  3) 仅 HTTP/3 (UDP)"
+                    read -r -p "请选择 [1-3] (默认: 1): " value
+                    case "${value:-1}" in
+                        1) value="" ;;
+                        2) value="tcp" ;;
+                        3) value="udp" ;;
+                        *) _error "无效选择。"; return 1 ;;
+                    esac
+                    current=$(printf '%s' "$expected_node" | jq -r '.quic_congestion_control // "bbr"')
+                    echo "QUIC 拥塞控制 (当前: ${current}):  1) bbr  2) cubic  3) reno"
+                    read -r -p "请选择 [1-3] (默认: 1): " value2
+                    case "${value2:-1}" in
+                        1|bbr) value2="bbr" ;;
+                        2|cubic) value2="cubic" ;;
+                        3|reno) value2="reno" ;;
+                        *) _error "无效选择。"; return 1 ;;
+                    esac
+                    _confirm_node_change "$tag" "$expected_node" "$expected_metadata" "$proxy_name" naive_network_cc "$value" "$value2"
                     ;;
                 *) _error "该节点没有此修改项。"; return 1 ;;
             esac
@@ -9937,6 +10322,19 @@ _modify_node() {
             read -r -p "请输入客户端下行 Mbps: " value2
             [[ "$value" =~ ^[0-9]+$ && "$value2" =~ ^[0-9]+$ ]] && [ "$value" -ge 1 ] && [ "$value2" -ge 1 ] || { _error "带宽必须是正整数。"; return 1; }
             _confirm_node_change "$tag" "$expected_node" "$expected_metadata" "$proxy_name" hy2_bandwidth "$value" "$value2"
+            ;;
+        9)
+            [ "$variant" = "hysteria2" ] || { _error "该节点没有 BBR 拥塞配置。"; return 1; }
+            current=$(printf '%s' "$expected_node" | jq -r '.bbr_profile // "standard"')
+            echo "  1) standard (默认)  2) conservative  3) aggressive  (当前: ${current})"
+            read -r -p "请选择 [1-3] (默认: 1): " value
+            case "${value:-1}" in
+                1|standard) value="standard" ;;
+                2|conservative) value="conservative" ;;
+                3|aggressive) value="aggressive" ;;
+                *) _error "无效选择。"; return 1 ;;
+            esac
+            _confirm_node_change "$tag" "$expected_node" "$expected_metadata" "$proxy_name" hy2_bbr "$value"
             ;;
         0) return ;;
         *) _error "无效选择。"; return 1 ;;
@@ -10098,9 +10496,10 @@ _require_singbox() {
     return 0
 }
 
-# [安装/更新 Sing-box 核心] — 最新稳定版或永久固定 v1.13.21
+# [安装/更新 Sing-box 核心] — 跟随最新稳定版
 _install_or_update_singbox() {
-    local current_ver="未安装" choice confirm
+    local current_ver="未安装" choice
+    _cleanup_legacy_singbox_core_lock || true
     if [ -f "${SINGBOX_BIN}" ]; then
         current_ver=$(${SINGBOX_BIN} version 2>/dev/null | head -n1 | awk '{print $3}')
         [ -n "$current_ver" ] || current_ver="未知"
@@ -10117,40 +10516,16 @@ _install_or_update_singbox() {
     else
         echo -e "  当前版本: ${GREEN}v${current_ver}${NC}"
     fi
-
-    if _singbox_core_is_locked; then
-        echo -e "  版本策略: ${YELLOW}固定 v${SINGBOX_FIXED_VERSION}（禁止升级）${NC}"
-        if [ "$current_ver" != "$SINGBOX_FIXED_VERSION" ]; then
-            _warn "检测到固定锁与当前核心版本不一致，请选择 [2] 恢复固定版。"
-        fi
-    else
-        echo -e "  版本策略: ${GREEN}跟随最新稳定版${NC}"
-    fi
+    echo -e "  版本策略: ${GREEN}跟随最新稳定版${NC}"
     echo ""
     echo -e "    ${GREEN}[1]${NC} 安装/更新最新稳定版"
-    echo -e "    ${GREEN}[2]${NC} 安装固定版 v${SINGBOX_FIXED_VERSION}（安装后禁止升级）"
     echo -e "    ${YELLOW}[0]${NC} 返回主菜单"
     echo ""
-    read -r -p "  请选择 [0-2]: " choice
+    read -r -p "  请选择 [0-1]: " choice
     case "$choice" in
-        1)
-            if _singbox_core_is_locked; then
-                _error "当前核心已固定为 v${SINGBOX_FIXED_VERSION}，不允许升级到其他版本。"
-                _info "如需修复或重装，请选择 [2] 重新安装固定版。"
-                return 1
-            fi
-            _do_update_singbox latest
-            ;;
-        2)
-            if ! _singbox_core_is_locked; then
-                _warn "安装完成后，脚本将永久锁定 v${SINGBOX_FIXED_VERSION}，后续菜单不再允许核心升级。"
-                read -r -p "  确认安装并锁定固定版？(y/N): " confirm
-                [[ "$confirm" =~ ^[Yy]$ ]] || { _info "已取消固定版安装。"; return 0; }
-            fi
-            _do_update_singbox "$SINGBOX_FIXED_VERSION"
-            ;;
+        1) _do_update_singbox latest ;;
         0) return 0 ;;
-        *) _error "无效输入，请选择 [0-2]。"; return 1 ;;
+        *) _error "无效输入，请选择 [0-1]。"; return 1 ;;
     esac
 }
 
@@ -10171,14 +10546,11 @@ _singbox_core_update_abort() {
 # 执行 sing-box 核心的安装/更新
 _do_update_singbox() {
     local install_target="${1:-latest}"
-    if [ "$install_target" = "latest" ] && _singbox_core_is_locked; then
-        _error "固定版锁已启用，拒绝执行 sing-box 核心升级。"
+    if [ "$install_target" != "latest" ]; then
+        _error "无效的 sing-box 安装目标: ${install_target}（仅支持最新稳定版）"
         return 1
     fi
-    case "$install_target" in
-        latest|"$SINGBOX_FIXED_VERSION") ;;
-        *) _error "无效的 sing-box 安装目标: ${install_target}"; return 1 ;;
-    esac
+    _cleanup_legacy_singbox_core_lock || return 1
 
     # 历史中断留下的整核大小残留先收掉，避免与本次下载叠加占满磁盘。
     _sweep_singbox_core_leftovers >/dev/null 2>&1 || true
@@ -10224,23 +10596,8 @@ _do_update_singbox() {
         return 1
     fi
 
-    if [ "$install_target" = "$SINGBOX_FIXED_VERSION" ]; then
-        if ! _write_singbox_core_lock; then
-            _error "固定版本锁写入失败，正在恢复旧核心。"
-            _manage_service stop >/dev/null 2>&1 || true
-            _rollback_singbox_binary
-            if [ -x "$SINGBOX_BIN" ]; then _manage_service restart >/dev/null 2>&1 || true; fi
-            trap - INT TERM
-            return 1
-        fi
-        _secure_state_permissions
-    fi
     _commit_singbox_binary
-    if [ "$install_target" = "$SINGBOX_FIXED_VERSION" ]; then
-        _success "[主] 服务已使用固定核心 v${SINGBOX_FIXED_VERSION} 启动，版本升级锁已生效。"
-    else
-        _success "[主] 服务已使用最新稳定核心 v${SINGBOX_STAGED_VERSION:-未知} 启动，更新已提交。"
-    fi
+    _success "[主] 服务已使用最新稳定核心 v${SINGBOX_STAGED_VERSION:-未知} 启动，更新已提交。"
     trap - INT TERM
 }
 
@@ -10599,9 +10956,6 @@ _main_menu() {
         local service_status="○ 未知"
         if [ -f "$SINGBOX_BIN" ]; then
             sb_version=" v$($SINGBOX_BIN version 2>/dev/null | head -n1 | awk '{print $3}')"
-            if _singbox_core_is_locked; then
-                sb_version="${sb_version} [固定]"
-            fi
             if [ "$INIT_SYSTEM" == "systemd" ]; then
                 if systemctl is-active --quiet sing-box 2>/dev/null; then
                     service_status="${GREEN}● 运行中${NC}"
@@ -11340,7 +11694,7 @@ _run_main_create_transaction() {
 _batch_create_nodes() {
     local input_str="$1"
     if [ -z "$input_str" ]; then
-        _info "请输入协议编号 (空格或逗号分隔，如: 1,6,9)"
+        _info "请输入协议编号 (空格或逗号分隔，如: 1,6,9；1=VLESS-Reality 5=AnyTLS 6=Hy2 7=TUIC 8=SS 9=VLESS 10=SOCKS5 11=Naive)"
         _warn "注：批量部署不支持含有 CDN 的协议 (2, 3, 4)"
         read -p "协议列表: " input_str
     fi
@@ -11357,8 +11711,8 @@ _batch_create_nodes() {
     local ss_occurences=0
 
     for pid in $proto_ids; do
-        if [[ ! "$pid" =~ ^(1|2|3|4|5|6|7|8|9|10)$ ]]; then
-            _error "协议 ID $pid 无效，请输入 1-10 范围内的协议编号。"
+        if [[ ! "$pid" =~ ^(1|2|3|4|5|6|7|8|9|10|11)$ ]]; then
+            _error "协议 ID $pid 无效，请输入 1-11 范围内的协议编号。"
             return 1
         fi
         if [[ "$pid" =~ ^(2|3|4)$ ]]; then
@@ -11371,7 +11725,7 @@ _batch_create_nodes() {
             ((ss_occurences++))
         fi
         [[ "$pid" =~ ^(6|8)$ ]] && has_complex=true
-        [[ "$pid" =~ ^(1|4|5|6|7)$ ]] && has_sni_req=true
+        [[ "$pid" =~ ^(1|4|5|6|7|11)$ ]] && has_sni_req=true
         [[ "$pid" == "6" ]] && has_hy2=true
     done
 
@@ -11398,8 +11752,12 @@ _batch_create_nodes() {
     local hy2_hop="false"
     local hy2_hop_range=""
     if [ "$has_hy2" = true ]; then
-        read -p "是否开启 Hysteria2 QUIC 混淆? (y/N): " hy2_q_choice
-        [[ "$hy2_q_choice" == "y" ]] && hy2_obfs="salamander"
+        read -p "Hysteria2 QUIC 混淆 [none/salamander/gecko，输入 y 等同于 salamander] (默认 none): " hy2_q_choice
+        case "${hy2_q_choice:-none}" in
+            y|Y|salamander) hy2_obfs="salamander" ;;
+            gecko) hy2_obfs="gecko" ;;
+            *) hy2_obfs="none" ;;
+        esac
         read -p "是否开启 Hysteria2 端口跳跃? (y/N): " hy2_h_choice
         if [[ "$hy2_h_choice" == "y" ]]; then
             hy2_hop="true"
@@ -11441,6 +11799,7 @@ _batch_create_nodes() {
     for planned_pid in $proto_ids; do
         case "$planned_pid" in
             6|7) planned_protocols+=("udp") ;;
+            11) planned_protocols+=("tcp+udp") ;;
             8)
                 for planned_variant in $(echo "$ss_variant" | tr ',' ' '); do
                     planned_protocols+=("tcp+udp")
@@ -11554,6 +11913,7 @@ _batch_create_nodes() {
                 7) _add_tuic || batch_failed=true ;;
                 9) _add_vless_tcp || batch_failed=true ;;
                 10) _add_socks || batch_failed=true ;;
+                11) _add_naive || batch_failed=true ;;
             esac
             [ "$batch_failed" = false ] || break
             ((bulk_idx++))
@@ -11598,17 +11958,18 @@ _show_add_node_menu() {
     echo -e "    ${GREEN}[8]${NC} Shadowsocks"
     echo -e "    ${GREEN}[9]${NC} VLESS (TCP)"
     echo -e "    ${GREEN}[10]${NC} SOCKS5"
+    echo -e "    ${GREEN}[11]${NC} Naive"
     echo ""
     
     echo -e "  ${CYAN}【快捷功能】${NC}"
-    echo -e "   ${GREEN}[11]${NC} 批量创建节点"
+    echo -e "   ${GREEN}[12]${NC} 批量创建节点"
     echo ""
     
     echo -e "  ─────────────────────────────────────────"
     echo -e "    ${YELLOW}[0]${NC} 返回主菜单"
     echo ""
     
-    read -p "  请输入选项 [0-11]: " choice
+    read -p "  请输入选项 [0-12]: " choice
 
     # 如果输入包含逗号或空格，自动进入批量处理模式
     if [[ "$choice" == *","* ]] || [[ "$choice" == *" "* ]]; then
@@ -11627,7 +11988,8 @@ _show_add_node_menu() {
         8) _run_main_create_transaction _add_shadowsocks_menu ;;
         9) _run_main_create_transaction _add_vless_tcp ;;
         10) _run_main_create_transaction _add_socks ;;
-        11) _run_main_create_transaction _batch_create_nodes ;;
+        11) _run_main_create_transaction _add_naive ;;
+        12) _run_main_create_transaction _batch_create_nodes ;;
         0) return ;;
         *) _error "无效输入，请重试。"; return 1 ;;
     esac
@@ -11647,6 +12009,7 @@ main() {
     # 1. 首次安装或依赖状态失效时才完整检查，避免每次 sb 进入菜单都触发包管理器
     _install_dependencies || return 1
     _with_state_lock _recover_all_transactions_locked || return 1
+    _cleanup_legacy_singbox_core_lock || true
     
     # 2. 根据核心安装状态决定初始化路径
     if [ -f "${SINGBOX_BIN}" ]; then
